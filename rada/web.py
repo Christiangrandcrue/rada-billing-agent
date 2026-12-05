@@ -71,7 +71,8 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
         pid = req.query.get("profile") or None
         if pid and pid not in profiles.profiles:
             pid = None
-        days = min(365, max(1, int(req.query.get("days", "30"))))
+        raw_days = req.query.get("days", "30")
+        days = min(365, max(1, int(raw_days))) if raw_days.isdigit() else 30
         m = metrics(store, pid, days)
         rows = store.all("SELECT * FROM events " + ("WHERE profile_id=? " if pid else "") +
                          "ORDER BY id DESC LIMIT 60", *([pid] if pid else []))
@@ -84,7 +85,8 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
                              "client": profiles.profiles[r["profile_id"]].name if r["profile_id"] in profiles.profiles else r["profile_id"],
                              "kind": r["kind"], "text": text})
         bot = bot_username_ref[0] if bot_username_ref else ""
-        clients = [{"id": p.id, "name": p.name, "about": p.about, "plans": len(p.plans),
+        clients = [{"id": p.id, "name": p.name + (" · демо через /connect" if p.id.startswith("c-") else ""),
+                    "about": p.about, "plans": len(p.plans),
                     "link": f"https://t.me/{bot}?start={p.id}" if bot else None,
                     "refund": "пропорционально" if p.refund_mode == "prorate" else "полный",
                     "pause": p.allow_pause} for p in profiles.profiles.values()]

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
@@ -60,7 +61,7 @@ class CancellationReader:
                     log.warning("API ЮKassa %s для %s", resp.status, payment_id)
                     return None
                 return await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as e:  # детали — бонус, без них агент тоже работает
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:  # детали — бонус, без них агент тоже работает
             log.warning("не удалось прочитать платёж из API: %s", e)
             return None
 
@@ -121,6 +122,9 @@ class Gateway:
             "description": reason[:250],
             "receipt": profile.build_receipt(email, plan, amount),
         })
+
+    async def get_refund(self, refund_id: str) -> Dict[str, Any]:
+        return await self.mcp.call("get_refund", {"id": refund_id})
 
     async def receipts(self, payment_id: Optional[str] = None, refund_id: Optional[str] = None) -> List[Dict[str, Any]]:
         args: Dict[str, Any] = {"limit": 10}

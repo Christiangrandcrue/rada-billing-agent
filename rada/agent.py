@@ -189,32 +189,23 @@ class Agent:
 
         async def request_refund(a: Dict[str, Any]) -> Dict[str, Any]:
             s = sub()
-            if not s or s["status"] not in ("active", "past_due", "paused"):
+            if not s or s["status"] not in ("active", "past_due"):
                 return {"error": "нет оплаченной подписки для возврата"}
-            paid = store.last_paid(s["id"])
-            if not paid:
-                return {"error": "не нашла оплаченный платёж"}
-            plan = profile.plan(s["plan_code"])
-            already = await self.billing.gw(profile).refunded_total(paid["id"])
-            available = Decimal(paid["amount"]) - already
-            if profile.refund_mode == "prorate":
-                left = max(0, ((parse(s["period_end"]) or now()) - now()).days)
-                amount = (Decimal(paid["amount"]) * left / plan.period_days).quantize(Decimal("0.01"), ROUND_DOWN)
-                calc = f"{left} из {plan.period_days} дн. не использовано"
-            else:
-                amount, calc = available, "полный возврат за неначатый период"
-            amount = min(amount, available)
-            if amount <= 0:
-                return {"error": "возвращать нечего: период использован или уже возвращён"}
+            if store.open_refund_request(s["id"]):
+                return {"error": "заявка на возврат уже у владельца", "next": "скажи клиенту, что заявка рассматривается"}
+            quote = await self.refund_quote(profile, s)
+            if "error" in quote:
+                return quote
+            amount, calc, paid_id, already = quote["amount"], quote["calc"], quote["payment_id"], quote["already"]
             approval_id = store.add_approval("refund", chat_id, {
-                "sub_id": s["id"], "payment_id": paid["id"], "amount": f"{amount:.2f}",
+                "sub_id": s["id"], "payment_id": paid_id, "amount": f"{amount:.2f}",
                 "reason": str(a.get("reason", ""))[:200], "calc": calc})
             store.event(profile.id, "refund_requested", chat_id, amount, approval=approval_id)
             customer = store.customer(chat_id)
             await billing.tell_owners(
                 profile,
                 f"Заявка на возврат №{approval_id}: {customer['name'] or chat_id}, {fmt_rub(amount)} "
-                f"({calc}). Причина: «{a.get('reason', '')}». Уже возвращено: {fmt_rub(already)}.",
+                f"({calc}). Причина: «{str(a.get('reason', ''))[:200]}». Уже возвращено: {fmt_rub(already)}.",
                 [[{"text": f"✅ Вернуть {fmt_rub(amount)}", "data": f"ap:{approval_id}:yes"},
                   {"text": "✖️ Отказать", "data": f"ap:{approval_id}:no"}]])
             return {"ok": True, "amount": fmt_rub(amount), "calc": calc, "status": "передано владельцу на решение"}
@@ -226,10 +217,13 @@ class Agent:
             days = int(a.get("days") or 0)
             if not s or s["status"] != "active":
                 return {"error": "заморозить можно только активную подписку"}
-            if not 1 <= days <= profile.pause_max_days:
-                return {"error": f"заморозка от 1 до {profile.pause_max_days} дн.", "next": "уточни срок"}
+            left = profile.pause_max_days - int(s["paused_days"] or 0)
+            if left <= 0:
+                return {"error": "заморозка в этом периоде уже использована", "next": "предложи другие варианты"}
+            if not 1 <= days <= left:
+                return {"error": f"заморозка от 1 до {left} дн. в этом периоде", "next": "уточни срок"}
             end = (parse(s["period_end"]) or now()) + timedelta(days=days)
-            store.update_subscription(s["id"], period_end=iso(end))
+            store.update_subscription(s["id"], period_end=iso(end), paused_days=int(s["paused_days"] or 0) + days)
             store.event(profile.id, "paused", chat_id, days=days)
             return {"ok": True, "new_renewal_date": human_date(end)}
 
@@ -237,7 +231,7 @@ class Agent:
             s = sub()
             if not s:
                 return {"error": "подписки нет"}
-            store.update_subscription(s["id"], autorenew=0)
+            store.update_subscription(s["id"], autorenew=0, next_retry_at=None)
             store.event(profile.id, "autorenew_off", chat_id)
             return {"ok": True, "works_until": human_date(parse(s["period_end"]))}
 
@@ -266,8 +260,11 @@ class Agent:
 
         def names_by_payment() -> Dict[str, str]:
             rows = store.all("SELECT p.id, c.name, c.email FROM payments p JOIN subscriptions s "
-                             "ON s.id=p.subscription_id JOIN customers c ON c.chat_id=s.chat_id")
+                             "ON s.id=p.subscription_id JOIN customers c ON c.chat_id=s.chat_id WHERE s.profile_id=?",
+                             profile.id)
             return {r["id"]: (r["name"] or r["email"] or "клиент") for r in rows}
+
+        own_shop = profile.shop is not None  # свой магазин — можно показывать и платежи вне агента
 
         async def find_payments(a: Dict[str, Any]) -> Dict[str, Any]:
             days = int(a.get("days") or 7)
@@ -277,6 +274,8 @@ class Agent:
             names = names_by_payment()
             out = []
             for it in items:
+                if it["id"] not in names and not own_shop:
+                    continue  # общий магазин установки: чужие платежи не показываем
                 value = Decimal(it["amount"]["value"])
                 if lo is not None and value < Decimal(str(lo)):
                     continue
@@ -303,10 +302,14 @@ class Agent:
 
         async def pending_approvals(_: Dict[str, Any]) -> Dict[str, Any]:
             import json
-            return {"approvals": [{"id": r["id"], **json.loads(r["payload"])} for r in store.pending_approvals()]}
+            return {"approvals": [{"id": r["id"], **json.loads(r["payload"])}
+                                  for r in store.pending_approvals(profile.id)]}
 
         async def failure_reason(a: Dict[str, Any]) -> Dict[str, Any]:
-            info = await self.billing.gw(profile).cancellation(str(a.get("payment_id")))
+            pid = str(a.get("payment_id"))
+            if pid not in names_by_payment() and not own_shop:
+                return {"error": "такого платежа у этого сервиса нет"}
+            info = await self.billing.gw(profile).cancellation(pid)
             if not info:
                 return {"reason": None, "hint": "платёж не отменён или причина недоступна"}
             return {"reason": info["reason"], "human": REASON_HUMAN.get(info["reason"], info["reason"]),
@@ -315,6 +318,31 @@ class Agent:
         return {f.__name__: f for f in (find_payments, overview, subscribers, pending_approvals, failure_reason)}
 
     # ------------------------------------------------------------ решение владельца
+    async def refund_quote(self, profile: Profile, s) -> Dict[str, Any]:
+        """Сколько можно вернуть прямо сейчас — по последней оплате, прошлым возвратам и правилам сервиса."""
+        paid = self.store.last_paid(s["id"])
+        if not paid:
+            return {"error": "не нашла оплаченный платёж"}
+        plan = profile.plans.get(paid["plan_code"] or s["plan_code"]) or profile.plan(s["plan_code"])
+        already = await self.billing.gw(profile).refunded_total(paid["id"])
+        available = Decimal(paid["amount"]) - already
+        end = parse(s["period_end"]) or now()
+        used_days = max(0, (now() - (end - timedelta(days=plan.period_days))).days)
+        if profile.refund_mode == "prorate":
+            left = max(0, (end - now()).days)
+            amount = (Decimal(paid["amount"]) * min(left, plan.period_days) / plan.period_days).quantize(
+                Decimal("0.01"), ROUND_DOWN)
+            calc = f"{min(left, plan.period_days)} из {plan.period_days} дн. не использовано"
+        else:
+            if used_days >= 1:
+                return {"error": "по правилам сервиса полный возврат — только за неначатый период",
+                        "next": "предложи заморозку, если она есть, или передай вопрос владельцу словами"}
+            amount, calc = available, "полный возврат за неначатый период"
+        amount = min(amount, available)
+        if amount <= 0:
+            return {"error": "возвращать нечего: период использован или уже возвращён"}
+        return {"amount": amount, "calc": calc, "payment_id": paid["id"], "already": already}
+
     async def decide_refund(self, approval_id: int, owner_id: int, approve: bool) -> str:
         import json
         row = self.store.approval(approval_id)
@@ -325,26 +353,41 @@ class Agent:
         data = json.loads(row["payload"])
         sub = self.store.subscription(int(data["sub_id"]))
         profile = self.profiles.get(sub["profile_id"])
-        plan = profile.plan(sub["plan_code"])
+        plan = profile.plans.get(sub["plan_code"]) or next(iter(profile.plans.values()))
         customer = self.store.customer(sub["chat_id"])
-        amount = Decimal(data["amount"])
+        requested = Decimal(data["amount"])
         if not approve:
-            self.store.event(profile.id, "refund_declined", sub["chat_id"], amount)
+            self.store.event(profile.id, "refund_declined", sub["chat_id"], requested)
             await self.billing.notify(sub["chat_id"], "Владелец сервиса не одобрил возврат. Если есть вопросы — "
                                                       "напишите, я передам.", None)
             return f"Возврат №{approval_id} отклонён, клиенту сообщила."
-        try:
-            refund = await self.billing.gw(profile).refund(profile, plan, customer["email"], data["payment_id"], amount,
-                                          f"Возврат по заявке №{approval_id}: {data.get('reason', '')}")
-        except Exception as e:  # ЮKassa отказала — владелец должен это увидеть, а не гадать
-            self.store.set_approval_status(approval_id, "failed")
-            self.store.event(profile.id, "refund_error", sub["chat_id"], amount, error=str(e)[:200])
-            return f"Возврат №{approval_id} не прошёл в ЮKassa: {e}"
-        self.store.add_refund(refund["id"], data["payment_id"], amount, refund.get("status", "pending"))
-        self.store.update_subscription(sub["id"], autorenew=0, status="canceled")
-        self.store.set_approval_status(approval_id, "done")
+        async with self.billing.lock(sub["id"]):
+            sub = self.store.subscription(sub["id"])
+            # за время ожидания всё могло измениться: пересчитываем по текущему состоянию
+            if sub["status"] not in ("active", "past_due"):
+                self.store.set_approval_status(approval_id, "stale")
+                return f"Заявка №{approval_id} устарела: подписка уже {sub['status']}. Денег не трогаю."
+            quote = await self.refund_quote(profile, sub)
+            if "error" in quote or quote["payment_id"] != data["payment_id"]:
+                self.store.set_approval_status(approval_id, "stale")
+                await self.billing.notify(sub["chat_id"], "Подписка изменилась, пока заявка ждала решения. "
+                                                          "Если возврат ещё нужен — напишите, я пересчитаю.", None)
+                return f"Заявка №{approval_id} устарела (подписка изменилась). Клиенту предложила подать заново."
+            amount = min(requested, quote["amount"])
+            try:
+                refund = await self.billing.gw(profile).refund(profile, plan, customer["email"], data["payment_id"],
+                                                               amount, f"Возврат по заявке №{approval_id}: "
+                                                                       f"{data.get('reason', '')}")
+            except Exception as e:  # ЮKassa отказала — владелец и клиент должны это увидеть
+                self.store.set_approval_status(approval_id, "failed")
+                self.store.event(profile.id, "refund_error", sub["chat_id"], amount, error=str(e)[:200])
+                await self.billing.notify(sub["chat_id"], "Возврат одобрен, но ЮKassa его пока не провела. "
+                                                          "Владелец в курсе, вернусь с ответом.", None)
+                return f"Возврат №{approval_id} не прошёл в ЮKassa: {e}"
+            self.store.add_refund(refund["id"], data["payment_id"], amount, refund.get("status", "pending"))
+            self.store.update_subscription(sub["id"], autorenew=0, status="canceled", next_retry_at=None)
+            self.store.set_approval_status(approval_id, "done")
         self.store.event(profile.id, "refunded", sub["chat_id"], amount, refund=refund["id"])
         await self.billing.notify(sub["chat_id"], f"Возврат {fmt_rub(amount)} оформлен ✅ Деньги придут на карту, "
                                                   "чек возврата — на почту. Подписка закрыта.", None)
         return f"Готово: вернула {fmt_rub(amount)} (возврат {refund['id']}), чек возврата отправлен."
-

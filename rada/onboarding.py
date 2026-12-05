@@ -43,7 +43,7 @@ def _clip(value: Any, limit: int) -> str:
     return str(value or "").strip()[:limit]
 
 
-def validate_draft(raw: Dict[str, Any], owner_chat_id: int) -> Dict[str, Any]:
+def validate_draft(raw: Dict[str, Any], owner_chat_id: int, taken_names: List[str] = ()) -> Dict[str, Any]:
     plans: List[Dict[str, Any]] = []
     for i, p in enumerate(raw.get("plans") or [], start=1):
         try:
@@ -59,7 +59,9 @@ def validate_draft(raw: Dict[str, Any], owner_chat_id: int) -> Dict[str, Any]:
         raise OnboardingError("в описании не нашлось тарифов с ценами — напишите, сколько стоит подписка и на какой срок")
     if len(plans) > 6:
         plans = plans[:6]
-    name = _clip(raw.get("name"), 60) or "Новый сервис"
+    name = _clip(raw.get("name"), 50) or "Новый сервис"
+    if name.casefold() in {n.casefold() for n in taken_names}:
+        name = f"{name} (демо)"  # нельзя выдать себя за уже подключённого клиента
     return {
         "id": "c-" + secrets.token_hex(3),
         "name": name,
@@ -79,7 +81,7 @@ def validate_draft(raw: Dict[str, Any], owner_chat_id: int) -> Dict[str, Any]:
     }
 
 
-async def draft_profile(llm: Llm, text: str, owner_chat_id: int) -> Dict[str, Any]:
+async def draft_profile(llm: Llm, text: str, owner_chat_id: int, taken_names: List[str] = ()) -> Dict[str, Any]:
     reply = await llm.write("Ты аккуратно извлекаешь настройки бизнеса в JSON. Никаких пояснений, только JSON.",
                             PROMPT.format(text=text[:3000]), "onboarding")
     match = re.search(r"\{.*\}", reply, re.S)
@@ -89,7 +91,7 @@ async def draft_profile(llm: Llm, text: str, owner_chat_id: int) -> Dict[str, An
         raw = json.loads(match.group(0))
     except ValueError as e:
         raise OnboardingError("не получилось разобрать описание — попробуйте ещё раз") from e
-    draft = validate_draft(raw, owner_chat_id)
+    draft = validate_draft(raw, owner_chat_id, list(taken_names))
     profile_from_dict(draft, "черновик")  # тот же загрузчик, что и для файлов: если не загрузится — не сохраним
     return draft
 

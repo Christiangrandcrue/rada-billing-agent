@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     card_exp          TEXT,                   -- YYYY-MM, из API (MCP срок карты не отдаёт)
     warned_at         TEXT,                   -- когда предупредили об истекающей карте
     agreed_at         TEXT,                   -- дата повтора, о которой договорились с клиентом
+    paused_days       INTEGER NOT NULL DEFAULT 0,  -- сколько дней заморозки уже использовано в периоде
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -48,6 +49,8 @@ CREATE TABLE IF NOT EXISTS payments (
     subscription_id INTEGER NOT NULL,
     kind            TEXT NOT NULL,            -- initial | renewal | retry | link
     period_key      TEXT,
+    plan_code       TEXT,
+    url             TEXT,
     amount          TEXT NOT NULL,
     status          TEXT NOT NULL,
     reason          TEXT,
@@ -122,6 +125,17 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Добавляет колонки, появившиеся после первого запуска стенда."""
+        want = {"subscriptions": [("paused_days", "INTEGER NOT NULL DEFAULT 0")],
+                "payments": [("plan_code", "TEXT"), ("url", "TEXT")]}
+        for table, cols in want.items():
+            have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
@@ -166,7 +180,7 @@ class Store:
 
     def current_subscription(self, chat_id: int, profile_id: str) -> Optional[sqlite3.Row]:
         return self.one(
-            "SELECT * FROM subscriptions WHERE chat_id=? AND profile_id=? AND status!='canceled' "
+            "SELECT * FROM subscriptions WHERE chat_id=? AND profile_id=? AND status NOT IN ('canceled','expired') "
             "ORDER BY id DESC LIMIT 1", chat_id, profile_id)
 
     def create_subscription(self, chat_id: int, profile_id: str, plan_code: str) -> int:
@@ -193,16 +207,43 @@ class Store:
 
     def due_retries(self, at: datetime) -> List[sqlite3.Row]:
         return self.all(
-            "SELECT * FROM subscriptions WHERE status='past_due' AND next_retry_at IS NOT NULL "
+            "SELECT * FROM subscriptions WHERE status='past_due' AND autorenew=1 AND next_retry_at IS NOT NULL "
             "AND next_retry_at<=? AND payment_method_id IS NOT NULL", iso(at))
 
+    def lapsed(self, at: datetime) -> List[sqlite3.Row]:
+        """Срок вышел, а продлевать не нужно (автопродление выключено)."""
+        return self.all("SELECT * FROM subscriptions WHERE status IN ('active','past_due') AND autorenew=0 "
+                        "AND period_end IS NOT NULL AND period_end<=?", iso(at))
+
     # --- платежи ---------------------------------------------------------
-    def add_payment(self, payment_id: str, sub_id: int, kind: str, amount: Decimal,
-                    status: str, period_key: Optional[str] = None) -> None:
+    def add_payment(self, payment_id: str, sub_id: int, kind: str, amount: Decimal, status: str,
+                    period_key: Optional[str] = None, plan_code: Optional[str] = None,
+                    url: Optional[str] = None) -> None:
         ts = iso(now())
         self.db.execute(
-            "INSERT OR IGNORE INTO payments(id, subscription_id, kind, period_key, amount, status, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?,?,?)", (payment_id, sub_id, kind, period_key, f"{amount:.2f}", status, ts, ts))
+            "INSERT INTO payments(id, subscription_id, kind, period_key, plan_code, url, amount, status, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (payment_id, sub_id, kind, period_key, plan_code, url, f"{amount:.2f}", status, ts, ts))
+
+    def reserve_attempt(self, sub_id: int, kind: str, period_key: str, amount: Decimal, plan_code: str) -> Optional[str]:
+        """Записать намерение списать ДО вызова ЮKassa. None — такая попытка уже есть (не списываем)."""
+        temp_id = f"intent:{sub_id}:{period_key}:{kind}"
+        try:
+            self.add_payment(temp_id, sub_id, kind, amount, "creating", period_key, plan_code)
+        except sqlite3.IntegrityError:
+            return None
+        return temp_id
+
+    def bind_payment(self, temp_id: str, payment_id: str) -> None:
+        self.db.execute("UPDATE payments SET id=?, status='pending', updated_at=? WHERE id=?",
+                        (payment_id, iso(now()), temp_id))
+
+    def open_link(self, sub_id: int, plan_code: str, within_minutes: int = 30) -> Optional[sqlite3.Row]:
+        """Неоплаченная ссылка, созданная недавно, — отдаём её же, а не плодим новые платежи."""
+        since = iso(now() - timedelta(minutes=within_minutes))
+        return self.one("SELECT * FROM payments WHERE subscription_id=? AND plan_code=? AND kind IN ('initial','link') "
+                        "AND status='pending' AND url IS NOT NULL AND created_at>=? ORDER BY created_at DESC LIMIT 1",
+                        sub_id, plan_code, since)
 
     def attempt_exists(self, sub_id: int, period_key: str, kind: str) -> bool:
         return self.one("SELECT 1 FROM payments WHERE subscription_id=? AND period_key=? AND kind=?",
@@ -217,7 +258,15 @@ class Store:
         return self.one("SELECT * FROM payments WHERE id=?", payment_id)
 
     def open_payments(self) -> List[sqlite3.Row]:
+        """Опрашиваем только свежие платежи; брошенные ссылки старше суток закрываем у себя."""
+        cutoff = iso(now() - timedelta(days=1))
+        self.db.execute("UPDATE payments SET status='expired', updated_at=? WHERE status='pending' AND created_at<?",
+                        (iso(now()), cutoff))
         return self.all("SELECT * FROM payments WHERE status IN ('pending','waiting_for_capture')")
+
+    def stuck_intents(self, older_than_minutes: int = 2) -> List[sqlite3.Row]:
+        return self.all("SELECT * FROM payments WHERE status='creating' AND created_at<?",
+                        iso(now() - timedelta(minutes=older_than_minutes)))
 
     def receipts_to_check(self) -> List[sqlite3.Row]:
         return self.all("SELECT * FROM payments WHERE status='succeeded' AND "
@@ -225,7 +274,7 @@ class Store:
 
     def last_paid(self, sub_id: int) -> Optional[sqlite3.Row]:
         return self.one("SELECT * FROM payments WHERE subscription_id=? AND status='succeeded' "
-                        "ORDER BY created_at DESC LIMIT 1", sub_id)
+                        "ORDER BY created_at DESC, rowid DESC LIMIT 1", sub_id)
 
     # --- возвраты и решения владельца --------------------------------------
     def add_refund(self, refund_id: str, payment_id: str, amount: Decimal, status: str) -> None:
@@ -233,8 +282,8 @@ class Store:
                         (refund_id, payment_id, f"{amount:.2f}", status, iso(now())))
 
     def refunds_to_check(self) -> List[sqlite3.Row]:
-        return self.all("SELECT * FROM refunds WHERE receipt_status IS NULL OR receipt_status='pending' "
-                        "OR status='pending'")
+        return self.all("SELECT * FROM refunds WHERE (receipt_status IS NULL OR receipt_status='pending' "
+                        "OR status='pending') AND created_at>=?", iso(now() - timedelta(days=3)))
 
     def update_refund(self, refund_id: str, **fields: Any) -> None:
         cols = ", ".join(f"{k}=?" for k in fields)
@@ -258,8 +307,15 @@ class Store:
     def set_approval_status(self, approval_id: int, status: str) -> None:
         self.db.execute("UPDATE approvals SET status=? WHERE id=?", (status, approval_id))
 
-    def pending_approvals(self) -> List[sqlite3.Row]:
-        return self.all("SELECT * FROM approvals WHERE status='pending' ORDER BY id")
+    def pending_approvals(self, profile_id: Optional[str] = None) -> List[sqlite3.Row]:
+        if profile_id is None:
+            return self.all("SELECT * FROM approvals WHERE status='pending' ORDER BY id")
+        return self.all("SELECT a.* FROM approvals a JOIN subscriptions s ON s.id=CAST(json_extract(a.payload,'$.sub_id') AS INTEGER) "
+                        "WHERE a.status='pending' AND s.profile_id=? ORDER BY a.id", profile_id)
+
+    def open_refund_request(self, sub_id: int) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM approvals WHERE kind='refund' AND status IN ('pending','approved') "
+                        "AND CAST(json_extract(payload,'$.sub_id') AS INTEGER)=?", sub_id)
 
     # --- журнал и история ----------------------------------------------------
     def event(self, profile_id: str, kind: str, chat_id: Optional[int] = None,
@@ -270,7 +326,10 @@ class Store:
 
     def remember(self, chat_id: int, role: str, content: str) -> None:
         self.db.execute("INSERT INTO history(chat_id, role, content, ts) VALUES(?,?,?,?)",
-                        (chat_id, role, content[:4000], iso(now())))
+                        (chat_id, role, content[:2000], iso(now())))
+        # история нужна модели только последняя: храним 40 сообщений на чат
+        self.db.execute("DELETE FROM history WHERE chat_id=? AND id NOT IN "
+                        "(SELECT id FROM history WHERE chat_id=? ORDER BY id DESC LIMIT 40)", (chat_id, chat_id))
 
     def recall(self, chat_id: int, limit: int = 12) -> List[Dict[str, str]]:
         rows = self.all("SELECT role, content FROM history WHERE chat_id=? ORDER BY id DESC LIMIT ?", chat_id, limit)

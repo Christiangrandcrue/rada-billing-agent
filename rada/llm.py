@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -47,7 +48,7 @@ class Llm:
                 if resp.status != 200:
                     raise LlmError(f"LLM HTTP {resp.status}: {text[:300]}")
                 data = json.loads(text)
-        except (aiohttp.ClientError, TimeoutError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise LlmError(f"LLM недоступна: {e}") from e
         usage = data.get("usage") or {}
         self._store.usage(purpose, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)), started)

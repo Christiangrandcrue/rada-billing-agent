@@ -100,6 +100,12 @@ class McpClient:
         return h
 
     async def _post(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            return await self._post_raw(payload)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as e:  # сеть — это тоже ошибка MCP для вызывающих
+            raise McpError(f"MCP недоступен: {type(e).__name__}: {e}") from e
+
+    async def _post_raw(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         async with self._http.post(self.url, json=payload, headers=self._headers(), timeout=self._timeout) as resp:
             sid = resp.headers.get("Mcp-Session-Id")
             if sid:

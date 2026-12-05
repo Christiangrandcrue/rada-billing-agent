@@ -91,3 +91,12 @@ class Outbox:
 
     async def __call__(self, chat_id, text, buttons=None):
         self.sent.append((chat_id, text, buttons))
+
+
+class LostResponseGateway(FakeGateway):
+    """ЮKassa провела автоплатёж, но ответ потерялся (таймаут)."""
+
+    async def charge_saved_card(self, profile, plan, email, payment_method_id):
+        await super().charge_saved_card(profile, plan, email, payment_method_id)
+        from rada.mcp_client import McpError
+        raise McpError("timeout")

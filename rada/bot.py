@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from datetime import timedelta
-from typing import Any, Dict
+from typing import Any, Deque, Dict, Optional, Set
 
 from . import onboarding
 from .agent import EMAIL_RE, Agent
@@ -32,7 +33,10 @@ class Bot:
         self._owner_code = owner_code
         self.demo_mode = demo_mode
         self._locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._owner_mode: Dict[int, bool] = {}
+        self._owner_mode: Dict[int, str] = {}  # chat -> профиль, в котором включён режим владельца
+        self._tasks: Set[asyncio.Task] = set()
+        self._hits: Dict[int, Deque[float]] = defaultdict(deque)
+        self._code_fails: Dict[int, Deque[float]] = defaultdict(deque)
         self._wanted_plan: Dict[int, str] = {}  # выбрал тариф кнопкой, ждём почту
         self._connect_wait: Dict[int, bool] = {}  # /connect: ждём описание бизнеса
         self._drafts: Dict[int, Dict[str, Any]] = {}  # черновики профилей на подтверждение
@@ -44,15 +48,31 @@ class Bot:
             try:
                 for upd in await self.tg.updates(offset):
                     offset = upd["update_id"] + 1
-                    asyncio.create_task(self._handle(upd))
+                    task = asyncio.create_task(self._handle(upd))
+                    self._tasks.add(task)
+                    task.add_done_callback(self._tasks.discard)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 log.warning("getUpdates: %s", e)
                 await asyncio.sleep(3)
 
+    def _too_fast(self, chat_id: int, per_minute: int = 15, per_day: int = 400) -> bool:
+        q, t = self._hits[chat_id], time.monotonic()
+        q.append(t)
+        while q and t - q[0] > 86400:
+            q.popleft()
+        return sum(1 for x in q if t - x < 60) > per_minute or len(q) > per_day
+
     async def _handle(self, upd: Dict[str, Any]) -> None:
         try:
+            chat = (upd.get("message") or (upd.get("callback_query") or {}).get("message") or {}).get("chat") or {}
+            if chat and chat.get("type") != "private":
+                return  # работаем только в личных чатах: права привязаны к человеку, а не к группе
+            if chat and self._too_fast(chat["id"]):
+                if len(self._hits[chat["id"]]) % 20 == 1:
+                    await self.tg.send(chat["id"], "Слишком много сообщений подряд — давайте чуть медленнее 🙂")
+                return
             if "callback_query" in upd:
                 await self._on_button(upd["callback_query"])
             elif "message" in upd and upd["message"].get("text"):
@@ -81,7 +101,10 @@ class Bot:
             if self._connect_wait.pop(chat_id, False):
                 await self._connect_draft(chat_id, text)
                 return
-            if EMAIL_RE.match(text) and not self._owner_mode.get(chat_id):
+            owner_mode = self._owner_mode.get(chat_id) == profile.id and self._is_owner(chat_id, profile)
+            if not owner_mode:
+                self._owner_mode.pop(chat_id, None)
+            if EMAIL_RE.match(text) and not owner_mode:
                 # почта — без модели: быстро и надёжно
                 self.store.set_email(chat_id, text)
                 plan_code = self._wanted_plan.pop(chat_id, None)
@@ -91,7 +114,7 @@ class Bot:
                     await self.tg.send(chat_id, "Сохранила почту для чеков ✅ Выберите тариф:", self._plan_rows(profile))
                 return
             try:
-                if self._owner_mode.get(chat_id):
+                if owner_mode:
                     res = await self.agent.reply_owner(chat_id, profile, text)
                 else:
                     res = await self.agent.reply_customer(chat_id, profile, text)
@@ -113,6 +136,7 @@ class Bot:
                 self.store.customer(chat_id)["profile_id"] if self.store.customer(chat_id) else self.default_profile)
             self.store.upsert_customer(chat_id, pid, name)
             self.store.forget(chat_id)
+            self._owner_mode.pop(chat_id, None)
             profile = self.profiles.get(pid)
             await self.tg.send(chat_id, profile.greeting.strip() + "\n\nТарифы:\n" + profile.plans_text(),
                                self._plan_rows(profile))
@@ -123,15 +147,24 @@ class Bot:
         elif cmd == "/demo":
             await self._demo_fast_forward(chat_id)
         elif cmd == "/owner":
-            if self._owner_code and hmac.compare_digest(arg, self._owner_code):
+            fails, t = self._code_fails[chat_id], time.monotonic()
+            while fails and t - fails[0] > 3600:
+                fails.popleft()
+            if len(fails) >= 5:
+                await self.tg.send(chat_id, "Слишком много попыток. Попробуйте через час.")
+                return
+            if self._owner_code and len(arg) == len(self._owner_code) and hmac.compare_digest(arg, self._owner_code):
                 if not self.store.customer(chat_id):
                     self.store.upsert_customer(chat_id, self.default_profile, name)
                 self.store.set_owner(chat_id)
-                self._owner_mode[chat_id] = True
+                self._owner_mode[chat_id] = self._profile_of(chat_id).id
+                log.warning("владелец установки подтверждён: chat %s", chat_id)
                 await self.tg.send(chat_id, "Вы владелец: сюда будут приходить заявки на возврат и сводки. "
                                             "Сейчас режим владельца — спрашивайте про оплаты свободным текстом. "
                                             "/client — вернуться в режим клиента, /admin — снова владелец.")
             else:
+                fails.append(t)
+                log.warning("неверный код владельца: chat %s (%s попыток за час)", chat_id, len(fails))
                 await self.tg.send(chat_id, "Код не подошёл.")
         elif cmd == "/digest":
             profile = self._profile_of(chat_id)
@@ -140,8 +173,9 @@ class Bot:
             else:
                 await self.tg.send(chat_id, "Сводка доступна владельцу сервиса.")
         elif cmd == "/connect":
-            if not self.demo_mode and not self.store.owners().count(chat_id):
-                await self.tg.send(chat_id, "Подключение новых сервисов доступно владельцу установки.")
+            if not self._may_connect(chat_id):
+                await self.tg.send(chat_id, "Подключение новых сервисов доступно владельцу установки "
+                                            "(в демо — до двух сервисов на человека).")
                 return
             if not self.store.customer(chat_id):
                 self.store.upsert_customer(chat_id, self.default_profile, name)
@@ -153,14 +187,16 @@ class Bot:
                                         "Например: «Студия йоги. Абонемент 8 занятий — 4 500 ₽ на месяц, безлимит — "
                                         "7 900 ₽. Деньги не возвращаем, но можно заморозить до 14 дней. Общаемся на ты, тепло».")
         elif cmd in ("/admin", "/client"):
-            if not self._is_owner(chat_id) and not (self.store.customer(chat_id) or {"is_owner": 0})["is_owner"]:
+            profile = self._profile_of(chat_id)
+            if not self._is_owner(chat_id, profile):
                 await self.tg.send(chat_id, "Эта команда для владельца сервиса.")
                 return
-            self._owner_mode[chat_id] = cmd == "/admin"
-            if cmd == "/client" and arg in self.profiles.profiles:
-                self.store.upsert_customer(chat_id, arg, name)
-            mode = "владельца" if self._owner_mode[chat_id] else f"клиента ({self._profile_of(chat_id).name})"
-            await self.tg.send(chat_id, f"Режим {mode}.")
+            if cmd == "/admin":
+                self._owner_mode[chat_id] = profile.id
+                await self.tg.send(chat_id, f"Режим владельца · {profile.name}. Спрашивайте про оплаты.")
+            else:
+                self._owner_mode.pop(chat_id, None)
+                await self.tg.send(chat_id, f"Режим клиента · {profile.name}.")
         elif cmd == "/reload":
             c = self.store.customer(chat_id)
             if c and c["is_owner"]:
@@ -168,6 +204,14 @@ class Bot:
                 await self.tg.send(chat_id, "Профили перечитаны: " + ", ".join(ids))
         else:
             await self.tg.send(chat_id, "Не знаю такой команды. Просто напишите, что нужно, — разберусь.")
+
+    def _may_connect(self, chat_id: int) -> bool:
+        if chat_id in self.store.owners():
+            return True
+        if not self.demo_mode:
+            return False
+        mine = sum(1 for p in self.profiles.profiles.values() if p.id.startswith("c-") and chat_id in p.owner_chat_ids)
+        return mine < 2
 
     def _is_owner(self, chat_id: int, profile=None) -> bool:
         profile = profile or self._profile_of(chat_id)
@@ -256,21 +300,28 @@ class Bot:
                 if not sub or sub["chat_id"] != chat_id:
                     return
                 if kind == "link":
+                    if sub["status"] not in ("active", "past_due", "pending"):
+                        await self.tg.send(chat_id, "Эта подписка закрыта. Чтобы подключить тариф заново — /start")
+                        return
                     res = await self.billing.new_link(sub["id"])
                     await self.tg.send(chat_id, f"Вот ссылка на оплату {res['amount']}. Карта сохранится для "
                                                 "следующих продлений.",
                                        [[{"text": f"💳 Оплатить {res['amount']}", "url": res["url"]}]])
                 elif kind == "retry":
+                    if sub["status"] != "past_due":
+                        await self.tg.send(chat_id, "Сейчас списывать нечего — подписка в порядке. /status")
+                        return
                     pay = await self.billing.charge(sub["id"], "retry")
                     if pay is None:
                         await self.tg.send(chat_id, "Эту попытку я уже делала — лучше оплатить другой картой.",
                                            [[{"text": "💳 Оплатить другой картой", "data": f"link:{sub['id']}"}]])
                 else:
-                    self.store.update_subscription(sub["id"], autorenew=0, status="canceled")
+                    self.store.update_subscription(sub["id"], autorenew=0, status="canceled", next_retry_at=None)
                     self.store.event(sub["profile_id"], "autorenew_off", chat_id)
                     await self.tg.send(chat_id, "Хорошо, автопродление отключено. Если передумаете — просто напишите.")
             elif kind == "cn":
-                await self._connect_confirm(chat_id, rest == "ok")
+                if rest in ("ok", "redo") and self._may_connect(chat_id):
+                    await self._connect_confirm(chat_id, rest == "ok")
             elif kind == "ap":
                 approval_id, _, verdict = rest.partition(":")
                 row = self.store.approval(int(approval_id))
@@ -283,7 +334,8 @@ class Bot:
     # -------------------------------------------------- подключение клиента
     async def _connect_draft(self, chat_id: int, text: str) -> None:
         try:
-            draft = await onboarding.draft_profile(self.agent.llm, text, chat_id)
+            taken = [p.name for p in self.profiles.profiles.values()]
+            draft = await onboarding.draft_profile(self.agent.llm, text, chat_id, taken)
         except onboarding.OnboardingError as e:
             self._connect_wait[chat_id] = True
             await self.tg.send(chat_id, f"Не получилось: {e}. Опишите, пожалуйста, ещё раз.")

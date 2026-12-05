@@ -19,9 +19,10 @@ def metrics(store: Store, profile_id: Optional[str], days: int = 30) -> Dict[str
     def count(kind: str) -> int:
         return int(store.one(f"SELECT COUNT(*) n FROM events WHERE {cond} AND kind=?", *args, kind)["n"])
 
-    failed_subs = store.one(f"SELECT COUNT(DISTINCT chat_id) n FROM events WHERE {cond} AND kind='tactic'", *args)["n"]
-    at_risk = store.one(f"SELECT COALESCE(SUM(CAST(amount AS REAL)),0) v FROM (SELECT chat_id, MAX(amount) amount "
-                        f"FROM events WHERE {cond} AND kind='tactic' GROUP BY chat_id)", *args)["v"]
+    # эпизод отказа = первая неудача подписки после активного периода (флаг first в событии tactic)
+    ep = store.one(f"SELECT COUNT(*) n, COALESCE(SUM(CAST(amount AS REAL)),0) v FROM events WHERE {cond} "
+                   f"AND kind='tactic' AND json_extract(data,'$.first')=1", *args)
+    failed_subs, at_risk = ep["n"], ep["v"]
     rescued = total("rescued")
     mins = store.one(f"SELECT AVG(CAST(json_extract(data,'$.minutes') AS REAL)) m FROM events WHERE {cond} "
                      f"AND kind='rescued'", *args)["m"]
@@ -34,7 +35,7 @@ def metrics(store: Store, profile_id: Optional[str], days: int = 30) -> Dict[str
         "renewed": count("renewed"), "renewed_rub": float(total("renewed")),
         "failed_renewals": int(failed_subs), "at_risk_rub": round(float(at_risk), 2),
         "rescued": count("rescued"), "rescued_rub": float(rescued),
-        "rescue_rate": round(float(rescued) / at_risk * 100) if at_risk else None,
+        "rescue_rate": min(100, round(float(rescued) / at_risk * 100)) if at_risk else None,
         "avg_rescue_minutes": round(mins) if mins else None,
         "card_warnings": count("card_warning"), "agreements": count("agreement"),
         "refunds": count("refunded"), "refunds_rub": float(total("refunded")),

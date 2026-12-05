@@ -17,7 +17,7 @@ from aiohttp import web
 from .agent import Agent
 from .billing import Billing
 from .bot import Bot
-from .config import Settings
+from .config import Settings, _secret
 from .llm import Llm
 from .mcp_client import McpClient
 from .profiles import ProfileRegistry
@@ -69,8 +69,10 @@ async def main() -> None:
         await tg.set_commands()
         billing = Billing(store, gateways, profiles, llm, tg.send, s.owner_chat_ids)
         agent = Agent(store, billing, profiles, llm, s.demo_mode)
-        bot = Bot(tg, store, profiles, agent, billing, s.default_profile,
-                  os.environ.get("OWNER_CODE", ""), s.demo_mode)
+        owner_code = _secret("OWNER_CODE")
+        if owner_code and len(owner_code) < 12:
+            log.warning("OWNER_CODE короче 12 символов — задайте длинный код")
+        bot = Bot(tg, store, profiles, agent, billing, s.default_profile, owner_code, s.demo_mode)
 
         username: List[str] = [me.get("username", "")]
         runner = web.AppRunner(build_app(store, profiles, username))

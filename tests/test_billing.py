@@ -117,7 +117,7 @@ async def test_warns_before_card_expires(env):
     store, profiles, gw, out, billing = env
     exp = (now() + timedelta(days=5)).strftime("%Y-%m")  # карта истекает раньше продления через 30 дней
     await subscribe(store, profiles, gw, billing, card_exp=exp)
-    assert any("Привязать новую карту" in str(rows) for c, t, rows in out.sent if c == CHAT)
+    assert any("Оплатить заранее новой картой" in str(rows) for c, t, rows in out.sent if c == CHAT)
     assert store.one("SELECT COUNT(*) n FROM events WHERE kind='card_warning'")["n"] == 1
 
 
