@@ -22,6 +22,15 @@ from .store import Store, iso, now, parse
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Zа-яА-Я]{2,}$")
 
 
+def plain(text: str) -> str:
+    """Telegram без parse_mode показывает разметку как есть — убираем её."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"(?m)^#{1,6}\s*", "", text)
+    text = re.sub(r"(?m)^\s*[-*]\s+", "• ", text)
+    return text.strip()
+
+
 def _fn(name: str, description: str, properties: Optional[Dict[str, Any]] = None,
         required: Optional[List[str]] = None) -> Dict[str, Any]:
     return {"type": "function", "function": {
@@ -91,12 +100,28 @@ class Agent:
 - Перед оплатой нужна почта для чека: если её нет — спроси и сохрани через save_email.
 - Списывать без согласия клиента нельзя. Возвраты решает владелец — не обещай одобрение.
 - Если инструмент вернул ошибку, следуй подсказке в поле next или объясни клиенту по-человечески.
-- Отвечай по-русски, коротко. Ссылки на оплату система добавит кнопкой — не вставляй URL в текст.
+- Отвечай по-русски, коротко, обычным текстом без Markdown (без звёздочек и решёток). Ссылки на оплату
+  система добавит кнопкой — не вставляй URL в текст.
 Сегодня {self._today()} (МСК)."""
+
+    def customer_state(self, chat_id: int, profile: Profile) -> str:
+        c = self.store.customer(chat_id)
+        s = self.store.current_subscription(chat_id, profile.id)
+        email = "сохранена" if c and c["email"] else "нет — спроси перед оплатой"
+        if not s:
+            sub = "нет"
+        else:
+            plan = profile.plans.get(s["plan_code"])
+            sub = (f"«{plan.title if plan else s['plan_code']}», статус {s['status']}, оплачено до "
+                   f"{human_date(parse(s['period_end']))}, автопродление {'вкл' if s['autorenew'] else 'выкл'}")
+            if s["last_reason"]:
+                sub += f", последний отказ: {REASON_HUMAN.get(s['last_reason'], s['last_reason'])}"
+        return f"Состояние клиента сейчас: почта для чека — {email}; подписка — {sub}."
 
     def owner_prompt(self, profile: Profile) -> str:
         return f"""Ты — Рада, ИИ-агент по оплатам сервиса «{profile.name}». С тобой говорит владелец.
-Отвечай как финансовый ассистент: цифры, кто, сколько, почему, что делаем. Коротко, по-русски.
+Отвечай как финансовый ассистент: цифры, кто, сколько, почему, что делаем. Коротко, по-русски,
+обычным текстом без Markdown.
 Данные бери только из инструментов, ничего не выдумывай. Суммы — в рублях.
 Сегодня {self._today()} (МСК)."""
 
@@ -104,7 +129,9 @@ class Agent:
     async def reply_customer(self, chat_id: int, profile: Profile, text: str) -> Dict[str, Any]:
         h = self._customer_handlers(chat_id, profile)
         history = self.store.recall(chat_id)
-        result = await self.llm.run(self.customer_prompt(profile), history, text, CUSTOMER_TOOLS, h, "customer")
+        system = self.customer_prompt(profile) + "\n" + self.customer_state(chat_id, profile)
+        result = await self.llm.run(system, history, text, CUSTOMER_TOOLS, h, "customer")
+        result["text"] = plain(result["text"])
         self.store.remember(chat_id, "user", text)
         self.store.remember(chat_id, "assistant", result["text"])
         return result
@@ -251,6 +278,7 @@ class Agent:
         h = self._owner_handlers(profile)
         history = self.store.recall(-chat_id, 6)  # отдельная история для режима владельца
         result = await self.llm.run(self.owner_prompt(profile), history, text, OWNER_TOOLS, h, "owner")
+        result["text"] = plain(result["text"])
         self.store.remember(-chat_id, "user", text)
         self.store.remember(-chat_id, "assistant", result["text"])
         return result

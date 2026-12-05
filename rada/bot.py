@@ -107,6 +107,8 @@ class Bot:
             if EMAIL_RE.match(text) and not owner_mode:
                 # почта — без модели: быстро и надёжно
                 self.store.set_email(chat_id, text)
+                self.store.remember(chat_id, "user", text)
+                self.store.remember(chat_id, "assistant", "Сохранила почту для чеков.")
                 plan_code = self._wanted_plan.pop(chat_id, None)
                 if plan_code and plan_code in profile.plans:
                     await self._checkout(chat_id, profile, plan_code)
