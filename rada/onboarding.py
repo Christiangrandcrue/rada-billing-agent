@@ -28,11 +28,12 @@ PROMPT = """Ты настраиваешь ИИ-агента по оплатам 
   "voice": "тон общения с клиентами (на ты/на вы, стиль), 1–2 предложения",
   "rules": "3–5 правил процесса оплат и возвратов этого бизнеса, каждое с новой строки и с '- '",
   "plans": [{{"title": "название тарифа", "price": 1990, "period_days": 30, "summary": "что входит"}}],
-  "refund_mode": "prorate" или "full",
+  "refund_mode": "prorate" (пропорционально), "full" (полный за неначатый период) или "none" (не возвращаем),
   "pause_allowed": true/false, "pause_max_days": 0-60,
   "max_attempts": 1-4, "max_delay_days": 1-10}}
 Правила: цены и сроки бери только из описания; если цены не названы — не выдумывай, верни "plans": [].
-Если про возвраты ничего не сказано — "refund_mode": "prorate". Заморозка — только если владелец её упомянул."""
+Если владелец пишет, что деньги не возвращают, — "refund_mode": "none". Если про возвраты ничего не сказано —
+"prorate". Заморозка — только если владелец её упомянул."""
 
 
 class OnboardingError(ValueError):
@@ -74,7 +75,7 @@ def validate_draft(raw: Dict[str, Any], owner_chat_id: int, taken_names: List[st
                     "payment_mode": "full_payment", "currency": "RUB"},
         "retry": {"max_attempts": max(1, min(4, int(raw.get("max_attempts") or 3))),
                   "max_delay_days": max(1, min(10, int(raw.get("max_delay_days") or 7)))},
-        "refund": {"mode": "full" if raw.get("refund_mode") == "full" else "prorate"},
+        "refund": {"mode": raw.get("refund_mode") if raw.get("refund_mode") in ("full", "none") else "prorate"},
         "pause": {"allowed": bool(raw.get("pause_allowed")),
                   "max_days": max(0, min(60, int(raw.get("pause_max_days") or 0)))},
         "owner_chat_ids": [owner_chat_id],
@@ -98,10 +99,12 @@ async def draft_profile(llm: Llm, text: str, owner_chat_id: int, taken_names: Li
 
 def preview(draft: Dict[str, Any]) -> str:
     plans = "\n".join(f"• {p['title']} — {fmt_rub(money(p['price']))} за {p['period_days']} дн." for p in draft["plans"])
-    refund = "пропорционально неиспользованным дням" if draft["refund"]["mode"] == "prorate" else "полный за неначатый период"
+    refund = {"prorate": "пропорционально неиспользованным дням, только после вашего подтверждения",
+              "full": "полный за неначатый период, только после вашего подтверждения",
+              "none": "не возвращаем"}[draft["refund"]["mode"]]
     pause = f"да, до {draft['pause']['max_days']} дн." if draft["pause"]["allowed"] else "нет"
-    return (f"Вот как я буду работать для «{draft['name']}»:\n\n{plans}\n\n"
-            f"Тон: {draft['voice']}\nВозврат: {refund}, только после вашего подтверждения\n"
+    return (f"Вот как я буду работать для сервиса «{draft['name']}»:\n\n{plans}\n\n"
+            f"Тон: {draft['voice']}\nВозврат: {refund}\n"
             f"Заморозка: {pause}\nПовторы списания: до {draft['retry']['max_attempts']}, "
             f"не позже {draft['retry']['max_delay_days']} дн.\n\nПравила:\n{draft['rules']}")
 

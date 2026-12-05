@@ -66,3 +66,14 @@ def test_unbacked_claims_detected():
 def test_unbacked_claim_variants():
     from rada.agent import unbacked_claims
     assert unbacked_claims("Да, заявка на возврат уже ушла владельцу.", []) == ["request_refund"]
+
+
+def test_inn_checksum():
+    from rada.agent import inn_valid
+    assert inn_valid("7707083893") and inn_valid("500100732259")
+    assert not inn_valid("1234567890") and not inn_valid("12345")
+
+
+def test_onboarding_no_refunds_mode():
+    d = validate_draft({"name": "Йога", "plans": [{"title": "8 занятий", "price": 4500}], "refund_mode": "none"}, 1)
+    assert d["refund"]["mode"] == "none"

@@ -123,7 +123,8 @@ class Profile:
         }
 
     def plans_text(self) -> str:
-        lines = [f"• {p.title} — {fmt_rub(p.price)} за {p.period_days} дн. {p.summary}".rstrip() for p in self.plans.values()]
+        lines = [f"• {p.title} — {fmt_rub(p.price)} за {p.period_days} дн." + (f" — {p.summary}" if p.summary else "")
+                 for p in self.plans.values()]
         return "\n".join(lines)
 
 

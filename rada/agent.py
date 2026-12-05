@@ -54,6 +54,21 @@ def unbacked_claims(text: str, actions: List[Dict[str, Any]], backed: Optional[s
     return out
 
 
+def inn_valid(inn: str) -> bool:
+    """Проверка ИНН по контрольным цифрам (10 — организация, 12 — ИП/физлицо)."""
+    if not inn.isdigit() or len(inn) not in (10, 12):
+        return False
+    d = [int(c) for c in inn]
+
+    def ctrl(weights):
+        return sum(w * x for w, x in zip(weights, d)) % 11 % 10
+
+    if len(inn) == 10:
+        return ctrl([2, 4, 10, 3, 5, 9, 4, 6, 8]) == d[9]
+    return (ctrl([7, 2, 4, 10, 3, 5, 9, 4, 6, 8]) == d[10] and
+            ctrl([3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8]) == d[11])
+
+
 def resolve_plan(profile: Profile, value: str):
     """Код тарифа или его название (модель иногда передаёт название) → тариф профиля."""
     key = value.strip().strip("«»\"'").casefold()
@@ -195,7 +210,16 @@ class Agent:
         req = self.store.open_refund_request(s["id"]) if s else None
         refund = (f"заявка №{req['id']} у владельца, ждёт решения" if req else
                   "открытых заявок нет (если клиент просит возврат — вызови request_refund)")
-        return (f"Тарифы (код — название — цена): {plans}.\n"
+        refund_rule = {"prorate": "пропорционально неиспользованным дням, решает владелец",
+                       "full": "только полный и только за неначатый период, решает владелец",
+                       "none": "возвратов нет (можно передать вопрос владельцу словами)"}.get(profile.refund_mode, "решает владелец")
+        pause_rule = (f"разрешена, до {profile.pause_max_days} дн. за период" if profile.allow_pause
+                      else "в этом сервисе НЕТ — никогда не предлагай и не обещай её")
+        rules = (f"Правила сервиса: возврат — {refund_rule}; заморозка — {pause_rule}. "
+                 "Предлагай только то, что разрешено правилами и есть в инструментах.\n")
+        no_sub = ("Подписки нет — не предлагай заморозку, возврат, перенос или отмену; предложи выбрать тариф.\n"
+                  if not s or s["status"] == "pending" else "")
+        return (rules + no_sub + f"Тарифы (код — название — цена): {plans}.\n"
                 f"Состояние клиента сейчас (это факты, они важнее истории диалога): почта для чека — {email}; "
                 f"подписка — {sub}; возврат — {refund}.\n"
                 "Если клиент подтвердил выбор тарифа и почта есть — сразу вызывай start_subscription.")
@@ -277,7 +301,8 @@ class Agent:
                 return res
             return {"ok": True, "amount": res["amount"], "plan": plan.title,
                     "_buttons": [{"text": f"💳 Оплатить {res['amount']}", "url": res["url"]}],
-                    "note": "кнопка оплаты уже прикреплена к сообщению; карта сохранится для автопродления"}
+                    "note": "ссылка на оплату прикреплена кнопкой; тариф начнёт действовать ПОСЛЕ оплаты — не пиши, "
+                            "что он уже оформлен или подключён; карта сохранится для автопродления"}
 
         async def pay_now(_: Dict[str, Any]) -> Dict[str, Any]:
             s = sub()
@@ -422,8 +447,9 @@ class Agent:
                 return {"error": "нет такого тарифа", "next": "уточни тариф"}
             inn = re.sub(r"\D", "", str(a.get("inn", "")))
             company = str(a.get("company_name", "")).strip()[:200]
-            if len(inn) not in (10, 12):
-                return {"error": "ИНН должен быть из 10 или 12 цифр", "next": "попроси ИНН ещё раз"}
+            if not inn_valid(inn):
+                return {"error": "ИНН не проходит проверку (10 цифр для организации, 12 для ИП, с верными "
+                                 "контрольными цифрами)", "next": "попроси клиента проверить ИНН"}
             if len(company) < 2:
                 return {"error": "нужно название организации", "next": "спроси название организации"}
             s = sub()
@@ -550,6 +576,9 @@ class Agent:
         available = Decimal(paid["amount"]) - already
         end = parse(s["period_end"]) or now()
         used_days = max(0, (now() - (end - timedelta(days=plan.period_days))).days)
+        if profile.refund_mode == "none":
+            return {"error": "по правилам сервиса возвратов нет",
+                    "next": "предложи заморозку, если она есть, или пообещай передать вопрос владельцу словами"}
         if profile.refund_mode == "prorate":
             left = max(0, (end - now()).days)
             amount = (Decimal(paid["amount"]) * min(left, plan.period_days) / plan.period_days).quantize(

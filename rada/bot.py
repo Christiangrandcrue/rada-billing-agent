@@ -113,9 +113,9 @@ class Bot:
                 plan_code = self._wanted_plan.pop(chat_id, None)
                 if plan_code and plan_code in profile.plans:
                     await self._checkout(chat_id, profile, plan_code)
-                else:
-                    await self.tg.send(chat_id, "Сохранила почту для чеков ✅ Выберите тариф:", self._plan_rows(profile))
-                return
+                    return
+                # тариф могли выбрать словами — пусть агент продолжит разговор с уже сохранённой почтой
+                text = f"Моя почта для чека: {text}"
             try:
                 if owner_mode:
                     res = await self.agent.reply_owner(chat_id, profile, text)
@@ -146,7 +146,8 @@ class Bot:
         elif cmd == "/status":
             await self.tg.send(chat_id, self._status_text(chat_id))
         elif cmd == "/plans":
-            await self.tg.send(chat_id, self._profile_of(chat_id).plans_text())
+            profile = self._profile_of(chat_id)
+            await self.tg.send(chat_id, profile.plans_text(), self._plan_rows(profile))
         elif cmd == "/demo":
             await self._demo_fast_forward(chat_id)
         elif cmd == "/owner":

@@ -26,6 +26,8 @@ def describe(e: Dict[str, Any], profiles: ProfileRegistry) -> Optional[str]:
     amount = fmt_rub(__import__("decimal").Decimal(e["amount"])) if e["amount"] else ""
     reason = REASON_HUMAN.get(d.get("reason", ""), d.get("reason", ""))
     k = e["kind"]
+    if k == "checkout":
+        return f"Выставлена ссылка на оплату тарифа ({amount}) с чеком и сохранением карты"
     if k == "subscribed":
         return f"Оформлена подписка на {amount}, карта сохранена для автопродления"
     if k == "renewed":
@@ -74,7 +76,9 @@ def describe(e: Dict[str, Any], profiles: ProfileRegistry) -> Optional[str]:
         return ("Самопроверка: агент заявил о действии без вызова инструмента — ответ пересобран"
                 + (" и действие выполнено" if d.get("fixed") else ""))
     if k == "client_connected":
-        return f"Подключён новый клиент по описанию владельца: {d.get('plans')} тариф(а), без изменения кода"
+        n = int(d.get("plans") or 0)
+        word = "тариф" if n % 10 == 1 and n % 100 != 11 else "тарифа" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else "тарифов"
+        return f"Подключён новый клиент по описанию владельца: {n} {word}, без изменения кода"
     if k == "demo_fast_forward":
         return "Демо: время промотано до даты продления"
     return None
@@ -140,6 +144,11 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
             raise web.HTTPBadRequest(text="empty")
         if text == "/start" and profile in profiles.profiles:
             text = f"/start {profile}"
+        elif profile in profiles.profiles and not text.startswith("/start"):
+            c = store.customer(chat_id)
+            if c is None or c["profile_id"] != profile:
+                store.upsert_customer(chat_id, profile, "Гость сайта")  # выбранная на странице компания
+                store.forget(chat_id)
         cmd = text.split()[0].lower() if text.startswith("/") else ""
         if cmd in OWNER_ONLY:
             outbox.push(chat_id, "Команды владельца доступны только в Telegram.")
@@ -149,7 +158,8 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
             while q and t - q[0] > 86400:
                 q.popleft()
             if len(q) >= 2:
-                outbox.push(chat_id, "С этого адреса уже подключено два демо-сервиса за сутки.")
+                outbox.push(chat_id, "На стенде можно подключить не больше двух демо-сервисов в сутки с одного "
+                                     "подключения. Попробуйте завтра — или откройте уже созданный по ссылке.")
                 return web.json_response({"ok": True})
             q.append(t)
         chat = {"id": chat_id, "type": "private"}
