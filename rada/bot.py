@@ -8,7 +8,7 @@ from collections import defaultdict
 from datetime import timedelta
 from typing import Any, Dict
 
-from .agent import Agent
+from .agent import EMAIL_RE, Agent
 from .billing import Billing, human_date
 from .llm import LlmError
 from .mcp_client import McpError, McpToolError
@@ -32,6 +32,7 @@ class Bot:
         self.demo_mode = demo_mode
         self._locks: Dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._owner_mode: Dict[int, bool] = {}
+        self._wanted_plan: Dict[int, str] = {}  # выбрал тариф кнопкой, ждём почту
 
     # ---------------------------------------------------------------- цикл
     async def run(self) -> None:
@@ -74,15 +75,25 @@ class Bot:
         profile = self._profile_of(chat_id)
         async with self._locks[chat_id]:
             await self.tg.typing(chat_id)
+            if EMAIL_RE.match(text) and not self._owner_mode.get(chat_id):
+                # почта — без модели: быстро и надёжно
+                self.store.set_email(chat_id, text)
+                plan_code = self._wanted_plan.pop(chat_id, None)
+                if plan_code and plan_code in profile.plans:
+                    await self._checkout(chat_id, profile, plan_code)
+                else:
+                    await self.tg.send(chat_id, "Сохранила почту для чеков ✅ Выберите тариф:", self._plan_rows(profile))
+                return
             try:
                 if self._owner_mode.get(chat_id):
                     res = await self.agent.reply_owner(chat_id, profile, text)
                 else:
                     res = await self.agent.reply_customer(chat_id, profile, text)
             except (LlmError, McpError, McpToolError) as e:
+                # модель недоступна — деньги не должны ждать модель: даём действия кнопками
                 log.error("агент: %s", e)
-                await self.tg.send(chat_id, "Секунду, у меня заминка со связью. Напишите, пожалуйста, ещё раз "
-                                            "через минуту.")
+                await self.tg.send(chat_id, "Сейчас отвечаю в упрощённом режиме — выберите действие кнопкой:",
+                                   self._fallback_rows(chat_id, profile))
                 return
             rows = [[b] for b in res["buttons"]] or None
             await self.tg.send(chat_id, res["text"] or "Готово.", rows)
@@ -97,9 +108,8 @@ class Bot:
             self.store.upsert_customer(chat_id, pid, name)
             self.store.forget(chat_id)
             profile = self.profiles.get(pid)
-            rows = [[{"text": f"{p.title} — {fmt_rub(p.price)}", "data": f"plan:{p.code}"}]
-                    for p in profile.plans.values()]
-            await self.tg.send(chat_id, profile.greeting.strip() + "\n\nТарифы:\n" + profile.plans_text(), rows)
+            await self.tg.send(chat_id, profile.greeting.strip() + "\n\nТарифы:\n" + profile.plans_text(),
+                               self._plan_rows(profile))
         elif cmd == "/status":
             await self.tg.send(chat_id, self._status_text(chat_id))
         elif cmd == "/plans":
@@ -134,6 +144,34 @@ class Bot:
                 await self.tg.send(chat_id, "Профили перечитаны: " + ", ".join(ids))
         else:
             await self.tg.send(chat_id, "Не знаю такой команды. Просто напишите, что нужно, — разберусь.")
+
+    @staticmethod
+    def _plan_rows(profile):
+        return [[{"text": f"{p.title} — {fmt_rub(p.price)}", "data": f"plan:{p.code}"}] for p in profile.plans.values()]
+
+    def _fallback_rows(self, chat_id: int, profile):
+        s = self.store.current_subscription(chat_id, profile.id)
+        rows = [[{"text": "Моя подписка", "data": "status:0"}]]
+        if s and s["status"] == "past_due":
+            rows.insert(0, [{"text": "💳 Оплатить другой картой", "data": f"link:{s['id']}"}])
+            rows.insert(0, [{"text": "🔁 Повторить списание", "data": f"retry:{s['id']}"}])
+        elif not s or s["status"] == "pending":
+            rows = self._plan_rows(profile) + rows
+        return rows
+
+    async def _checkout(self, chat_id: int, profile, plan_code: str) -> None:
+        c = self.store.customer(chat_id)
+        plan = profile.plan(plan_code)
+        res = await self.billing.start(chat_id, profile, plan, c["email"])
+        if "error" in res:
+            await self.tg.send(chat_id, "У вас уже есть подписка — посмотрите /status. Чтобы сменить тариф, "
+                                        "напишите мне.")
+            return
+        self.store.remember(chat_id, "assistant", f"Создала оплату тарифа «{plan.title}» на {res['amount']}.")
+        await self.tg.send(chat_id, f"Тариф «{plan.title}» — {res['amount']} за {plan.period_days} дн. Карта "
+                                    "сохранится для автопродления, чек придёт на почту. Отключить продление "
+                                    "можно в любой момент — просто напишите мне.",
+                           [[{"text": f"💳 Оплатить {res['amount']}", "url": res["url"]}]])
 
     def _status_text(self, chat_id: int) -> str:
         profile = self._profile_of(chat_id)
@@ -174,10 +212,17 @@ class Bot:
         async with self._locks[chat_id]:
             if kind == "plan":
                 profile = self._profile_of(chat_id)
-                if rest in profile.plans:
-                    res = await self.agent.reply_customer(chat_id, profile,
-                                                          f"Хочу подключить тариф «{profile.plan(rest).title}».")
-                    await self.tg.send(chat_id, res["text"], [[b] for b in res["buttons"]] or None)
+                if rest not in profile.plans:
+                    return
+                c = self.store.customer(chat_id)
+                if c and c["email"]:
+                    await self._checkout(chat_id, profile, rest)
+                else:
+                    self._wanted_plan[chat_id] = rest
+                    await self.tg.send(chat_id, f"Отличный выбор — «{profile.plan(rest).title}». "
+                                                "Напишите почту, на неё придёт чек.")
+            elif kind == "status":
+                await self.tg.send(chat_id, self._status_text(chat_id))
             elif kind in ("link", "retry", "stop"):
                 sub = self.store.subscription(int(rest))
                 if not sub or sub["chat_id"] != chat_id:
