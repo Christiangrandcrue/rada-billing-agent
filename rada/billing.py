@@ -531,25 +531,31 @@ class Billing:
                 await self.tell_owners(profile, self.digest_text(profile))
 
     # -------------------------------------------------------------- тик
+    def _live(self, row) -> bool:
+        """Запись относится к подключённому профилю (профиль из /connect могли отключить — его записи не трогаем)."""
+        sub = row if "profile_id" in row.keys() else self.store.subscription(row["subscription_id"])
+        return sub is not None and sub["profile_id"] in self.profiles.profiles
+
     async def tick(self) -> None:
         """Раз в TICK_SECONDS: статусы платежей, продления, повторы, чеки. Сбой одной записи не останавливает остальные."""
-        for pay in self.store.open_payments():
+        live = self._live
+        for pay in filter(live, self.store.open_payments()):
             await self._guard(f"статус платежа {pay['id']}", self._poll_payment(pay))
-        for sub in self.store.due_renewals(now()):
+        for sub in filter(live, self.store.due_renewals(now())):
             await self._guard(f"продление {sub['id']}", self._safe_charge(sub["id"], "renewal"))
-        for sub in self.store.due_retries(now()):
+        for sub in filter(live, self.store.due_retries(now())):
             await self._guard(f"повтор {sub['id']}", self._safe_charge(sub["id"], "retry"))
-        for sub in self.store.lapsed(now(), LAPSE_GRACE_DAYS, PAST_DUE_CLOSE_DAYS):
+        for sub in filter(live, self.store.lapsed(now(), LAPSE_GRACE_DAYS, PAST_DUE_CLOSE_DAYS)):
             await self._guard(f"истечение {sub['id']}", self._expire(sub["id"]))
-        for sub in self.store.renewal_reminders_due(now() + timedelta(days=REMIND_DAYS)):
+        for sub in filter(live, self.store.renewal_reminders_due(now() + timedelta(days=REMIND_DAYS))):
             await self._guard(f"напоминание {sub['id']}", self._remind_renewal(sub["id"]))
-        for sub in self.store.expiring_cards(now() + timedelta(days=PREDUNNING_DAYS)):
+        for sub in filter(live, self.store.expiring_cards(now() + timedelta(days=PREDUNNING_DAYS))):
             await self._guard(f"карта {sub['id']}", self._maybe_warn_card(sub["id"]))
-        for inv in self.store.open_invoices():
+        for inv in filter(live, self.store.open_invoices()):
             await self._guard(f"счёт {inv['id']}", self._poll_invoice(inv))
-        for sub in self.store.invoice_renewals_due(now() + timedelta(days=3)):
+        for sub in filter(live, self.store.invoice_renewals_due(now() + timedelta(days=3))):
             await self._guard(f"счёт на продление {sub['id']}", self._invoice_renewal(sub["id"]))
-        for intent in self.store.stuck_intents():
+        for intent in filter(live, self.store.stuck_intents()):
             await self._guard(f"намерение {intent['id']}", self._stuck_intent(intent))
         await self._guard("чеки", self.check_receipts())
         await self._guard("сводка", self.morning_digest())
@@ -655,7 +661,7 @@ class Billing:
                                                 "Автосписание не начато — проверьте настройки магазина в профиле.")
 
     async def check_receipts(self) -> None:
-        for pay in self.store.receipts_to_check():
+        for pay in filter(self._live, self.store.receipts_to_check()):
             try:
                 items = await self.gw_for_payment(pay).receipts(payment_id=pay["id"])
             except GATEWAY_ERRORS as e:
@@ -675,7 +681,7 @@ class Billing:
                                                 "не зарегистрирован. Проверьте настройки онлайн-кассы.")
         for ref in self.store.refunds_to_check():
             src = self.store.payment(ref["payment_id"])
-            if src is None:
+            if src is None or not self._live(src):
                 continue
             gw = self.gw_for_payment(src)
             try:

@@ -505,3 +505,13 @@ async def test_invoice_switch_for_active_card_subscription(tmp_path, monkeypatch
     assert r["ok"] and "переведена на оплату по счёту" in r["note"]
     s = store.subscription(sub["id"])
     assert s["billing_mode"] == "invoice" and s["plan_code"] == "start"
+
+
+@pytest.mark.asyncio
+async def test_tick_skips_records_of_disconnected_profile(tmp_path, monkeypatch):
+    store, profiles, gw, billing, out, agent = make(tmp_path, monkeypatch)
+    p = profiles.get("assorta")
+    await billing.start(CHAT, p, p.plan("start"), "qa@example.com")       # неоплаченная ссылка
+    del profiles.profiles["assorta"]                                       # профиль отключили
+    await billing.tick()                                                   # без исключений и без запросов
+    assert gw.calls.count("create_payment:autopay") == 0
