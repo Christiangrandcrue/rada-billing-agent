@@ -7,7 +7,7 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Dict, List
 
-from .profiles import REASON_HUMAN, fmt_rub
+from .profiles import REASON_HUMAN, fmt_rub, plural
 from .store import iso, now
 from .yookassa import Gateway
 
@@ -71,8 +71,10 @@ def audit_text(a: Dict[str, Any], shop_name: str) -> str:
                   f"  — клиент не дошёл до оплаты: {g['abandoned']['n']} на {fmt_rub(g['abandoned']['rub'])}"]
         if a["top_reasons"]:
             top = a["top_reasons"][0]
-            lines.append(f"• Главная причина: {top['human']} — {top['n']} раз(а) на {fmt_rub(top['rub'])}")
-        lines.append(f"Из этого я отрабатываю сама: {agent_n} отказов на {fmt_rub(agent_rub)} — повтор в удобный клиенту "
+            lines.append(f"• Главная причина: {top['human']} — {top['n']} {plural(top['n'], 'раз', 'раза', 'раз')} "
+                         f"на {fmt_rub(top['rub'])}")
+        lines.append(f"Из этого я отрабатываю сама: {agent_n} {plural(agent_n, 'отказ', 'отказа', 'отказов')} на "
+                     f"{fmt_rub(agent_rub)} — повтор в удобный клиенту "
                      "день или ссылка на другую карту, без участия менеджера.")
     else:
         lines.append("Отказов не было — я буду следить, чтобы так и оставалось.")

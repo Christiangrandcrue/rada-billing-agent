@@ -89,7 +89,7 @@ async def test_loss_audit_groups_reasons(tmp_path, monkeypatch):
     a = await run_audit(gw, 30)
     assert a["canceled"]["n"] == 3 and a["groups"]["retry"]["n"] == 1 and a["groups"]["new_card"]["n"] == 1
     text = audit_text(a, "Assorta")
-    assert "отрабатываю сама: 2 отказов" in text
+    assert "отрабатываю сама: 2 отказа" in text
 
 
 @pytest.mark.asyncio

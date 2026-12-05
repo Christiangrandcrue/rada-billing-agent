@@ -26,6 +26,16 @@ def fmt_rub(value: Decimal) -> str:
     return f"{whole} ₽" if frac == "00" else f"{whole},{frac} ₽"
 
 
+def plural(n: int, one: str, few: str, many: str) -> str:
+    """Склонение: 1 отказ, 2 отказа, 5 отказов."""
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
 @dataclass(frozen=True)
 class Plan:
     code: str
