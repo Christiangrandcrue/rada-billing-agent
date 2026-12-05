@@ -59,6 +59,16 @@ CLAIMS = [
      "documents", ACTION),
 ]
 
+# Честный ответ, если и после самопроверки модель заявляет несделанное ДЕЙСТВИЕ (текст целиком заменяется)
+HONEST_FALLBACK = {
+    "pay_now": "Повторить списание с этой карты сейчас не получится. Могу прислать ссылку на оплату другой картой — "
+               "прислать?",
+    "request_refund": "Заявку на возврат я ещё не оформила. Подтвердите, пожалуйста, что оформить, — передам владельцу.",
+    "handoff_to_owner": "Пока я не передала вопрос владельцу. Оставьте почту для ответа — передам сразу.",
+    "documents": "Акты и УПД я не формирую: по счёту на почту приходит чек с ИНН организации. За актом могу передать "
+                 "вопрос владельцу.",
+}
+
 # Как назвать неподтверждённое заявление в подсказке модели на самопроверке
 CLAIM_HUMAN = {"documents": "пообещала акт/УПД — система их не формирует, чек с ИНН приходит на почту",
                "refund_done": "сказала, что возврат уже одобрен или проведён",
@@ -440,9 +450,18 @@ class Agent:
             result = retry
             still = unbacked_claims(result["text"], result["actions"], self.backed_state(chat_id, profile))
             if still:
-                # и второй проход заявил несделанное — такие предложения клиенту не уходят
-                result["text"] = drop_claims(result["text"], still) or (
-                    "Этого я пока не сделала. Напишите, пожалуйста, что нужно, — оформлю.")
+                # и второй проход заявил несделанное: действие — честная заготовка, состояние — вырезаем фразу
+                actions = [t for t in still if any(tool == t and kind is ACTION for _, tool, kind in CLAIMS)]
+                if actions:
+                    text_ = HONEST_FALLBACK.get(actions[0], "Этого я пока не сделала. Напишите, пожалуйста, что "
+                                                            "нужно, — оформлю.")
+                    if "«ты»" in profile.voice:  # заготовки на «вы» — в тоне сервиса
+                        for vy, ty in (("Напишите", "Напиши"), ("Подтвердите", "Подтверди"), ("Оставьте", "Оставь")):
+                            text_ = text_.replace(vy, ty)
+                    result["text"] = text_
+                else:
+                    result["text"] = drop_claims(result["text"], still) or (
+                        "Этого я пока не сделала. Напишите, пожалуйста, что нужно, — оформлю.")
             self.store.event(profile.id, "self_check", chat_id, tools=missing, fixed=not still)
         if CARD_REQUEST.search(result["text"] or ""):
             self.store.event(profile.id, "card_request_blocked", chat_id)
