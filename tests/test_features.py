@@ -182,3 +182,23 @@ async def test_pagination_stops_on_repeated_cursor():
     gw = Gateway(LoopMcp(), CancellationReader("", "", None))
     items = await gw.list_all_payments(max_items=500)
     assert len(items) == 1 and LoopMcp.calls <= 2
+
+
+@pytest.mark.asyncio
+async def test_retention_counted_when_agent_offers_pause_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    store = Store(str(tmp_path / "t.sqlite3"))
+    profiles = ProfileRegistry("profiles")
+    gw = InvoiceGateway()
+    billing = Billing(store, FakeGateways(gw), profiles, FakeLlm(), Outbox(), owner_ids=[999])
+    store.upsert_customer(CHAT, "school", "Ученик")
+    store.set_email(CHAT, "qa@example.com")
+    p = profiles.get("school")
+    res = await billing.start(CHAT, p, p.plan("group"), "qa@example.com")
+    gw.pay(res["payment_id"])
+    await billing.tick()
+    agent = Agent(store, billing, profiles, FakeLlm())
+    store.remember(CHAT, "user", "Хочу отменить подписку, нет времени")
+    h = agent._customer_handlers(CHAT, p, "Давай заморозим на 14 дней")
+    assert (await h["pause_subscription"]({"days": 14}))["ok"]
+    assert store.one("SELECT COUNT(*) n FROM events WHERE kind='retained'")["n"] == 1

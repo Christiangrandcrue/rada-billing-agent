@@ -42,6 +42,9 @@ CLAIMS = [
 ]
 
 
+CANCEL_INTENT = re.compile(r"(отмен|отключ|откаж|отписа|уйти|ухожу|не\s+нужн|больше\s+не\s+(буду|хочу))", re.I)
+
+
 def unbacked_claims(text: str, actions: List[Dict[str, Any]], backed: Optional[set] = None) -> List[str]:
     """Агент не должен сообщать о действии, которого не было. Заявление подкреплено, если инструмент
     реально выполнил действие в этом ответе (done) или состояние уже такое (backed)."""
@@ -279,7 +282,7 @@ class Agent:
 
     # ------------------------------------------------------------ клиент
     async def reply_customer(self, chat_id: int, profile: Profile, text: str) -> Dict[str, Any]:
-        h = self._customer_handlers(chat_id, profile)
+        h = self._customer_handlers(chat_id, profile, text)
         history = self.store.recall(chat_id)
         system = self.customer_prompt(profile) + "\n" + self.customer_state(chat_id, profile)
         clean, injected = sanitize_user_text(text)
@@ -315,8 +318,13 @@ class Agent:
         self.store.remember(chat_id, "assistant", result["text"])
         return result
 
-    def _customer_handlers(self, chat_id: int, profile: Profile):
+    def _customer_handlers(self, chat_id: int, profile: Profile, user_text: str = ""):
         store, billing = self.store, self.billing
+
+        def wants_to_leave() -> bool:
+            """Клиент в этом разговоре собирался уйти (отменить, отключить, «не нужно»)."""
+            recent = [h["content"] for h in store.recall(chat_id, 6) if h["role"] == "user"][-3:] + [user_text]
+            return any(CANCEL_INTENT.search(t or "") for t in recent)
 
         def sub():
             return store.current_subscription(chat_id, profile.id)
@@ -471,7 +479,10 @@ class Agent:
 
         def mark_retained(s, amount: Decimal, how: str) -> None:
             offered = parse(s["retention_offered_at"])
-            if offered is not None and now() - offered < timedelta(days=1) and s["autorenew"]:
+            offered_now = offered is not None and now() - offered < timedelta(days=1)
+            if s["autorenew"] and (offered_now or wants_to_leave()):
+                if not offered_now:  # агент предложил остаться сам, по правилам сервиса
+                    store.event(profile.id, "retention_offered", chat_id, amount, by="agent")
                 store.event(profile.id, "retained", chat_id, amount, how=how)
                 store.update_subscription(s["id"], retention_offered_at=None)
 
