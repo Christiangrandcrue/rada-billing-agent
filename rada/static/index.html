@@ -74,6 +74,16 @@ footer{margin-top:30px;color:var(--soft);font-size:13px}
 .chat form button{border:0;background:var(--accent);color:var(--bg);border-radius:10px;padding:0 14px;font:800 14px Manrope,sans-serif;cursor:pointer}
 .hint{font-size:12px;color:var(--soft);padding:0 12px 8px}
 @media (max-width:720px){.risk{grid-template-columns:1fr}}
+
+.vs{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.vs .col{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.vs .col.agent{background:var(--accent-bg);border-color:transparent}
+.vs h3{margin:0 0 8px;font-size:16px}
+.vs ol{margin:0;padding-left:20px;font-size:14px;color:var(--soft)}
+.vs .agent ol{color:var(--ink)}
+.vs .big{font:800 30px Manrope,sans-serif;margin-top:10px;font-variant-numeric:tabular-nums}
+.vs .note{font-size:12px;color:var(--soft);margin-top:6px}
+@media (max-width:720px){.vs{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
@@ -94,6 +104,21 @@ footer{margin-top:30px;color:var(--soft);font-size:13px}
 
   <div class="grid" id="tiles"></div>
 
+
+
+  <h2>Один отказ банка: вручную и с Радой</h2>
+  <div class="vs">
+    <div class="col"><h3>Вручную — менеджер</h3><ol>
+      <li>Заметить отказ автосписания в кабинете ЮKassa</li><li>Найти клиента и причину отказа</li>
+      <li>Написать клиенту, что случилось и что делать</li><li>Создать ссылку на оплату с чеком</li>
+      <li>Дождаться и проверить оплату</li><li>Продлить доступ и проверить чек</li></ol>
+      <div class="big">6 шагов</div><div class="note">время — когда менеджер заглянет в кабинет: часы или дни</div></div>
+    <div class="col agent"><h3>С Радой — агент сам</h3><ol>
+      <li>Списание по сохранённой карте в срок</li><li>Причина отказа → тактика по правилам сервиса</li>
+      <li>Объяснение клиенту простыми словами и кнопки</li><li>Договорённость о дате или ссылка на другую карту</li>
+      <li>Оплата → продление, чек проверен</li><li>Владельцу — короткое уведомление</li></ol>
+      <div class="big" id="vs-agent">0 действий человека</div><div class="note" id="vs-note">замер на стенде: тестовый магазин хакатона, тестовые карты ЮKassa</div></div>
+  </div>
 
   <h2>Выручка под риском — ближайшие 7 дней</h2>
   <div class="risk">
@@ -165,6 +190,7 @@ async function load(){
     <div class="chips"><span class="chip">тарифов: ${c.plans}</span><span class="chip">возврат: ${esc(c.refund)}</span><span class="chip">${c.pause?'заморозка вместо возврата':'без заморозки'}</span><span class="chip">profiles/${esc(c.id)}.yaml</span></div>
     ${c.link?`<a href="${esc(c.link)}" target="_blank" rel="noopener">Открыть как клиент в Telegram →</a>`:''}</div>`).join('');
   renderRisk(d.risk || {count:0,rub:0,items:[],handled:0}); renderAudit(d.audit);
+  if (m.avg_rescue_minutes!=null) document.getElementById('vs-note').textContent = `замер на стенде: от отказа банка до оплаты — ${m.avg_rescue_minutes} мин в среднем (${m.rescued} из ${m.failed_renewals}); тестовый магазин, тестовые карты ЮKassa`;
   const sel = document.getElementById('prof');
   if (!sel.options.length) d.clients.forEach(c=>{ const o=document.createElement('option'); o.value=c.id; o.textContent=c.name; sel.appendChild(o); });
   document.getElementById('feed').innerHTML = d.feed.length ? d.feed.map(f=>`<div class="row ${GOOD.has(f.kind)?'good':BAD.has(f.kind)?'bad':''}"><time>${esc(f.time)}</time><span class="who">${esc(f.client)}</span><span class="t">${esc(f.text)}</span></div>`).join('') : '<div class="empty">Пока событий нет — начните диалог с ботом.</div>';
