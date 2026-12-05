@@ -71,7 +71,9 @@ CUSTOMER_TOOLS = [
 
 OWNER_TOOLS = [
     _fn("find_payments", "Поиск платежей в ЮKassa по фильтрам (MCP get_payments). Возвращает компактный список "
-        "с именами клиентов. Нечёткие критерии («крупные», «вчерашние неудачные») переводи в фильтры сам.",
+        "с именами клиентов и сводку по статусам. Нечёткие критерии («крупные», «вчерашние неудачные») переводи "
+        "в фильтры сам. Если спрашивают про все платежи — НЕ указывай status, разбей ответ по статусам из сводки. "
+        "pending = ожидает оплаты клиентом, succeeded = оплачен, canceled = не прошёл.",
         {"status": {"type": "string", "enum": ["pending", "succeeded", "canceled"]},
          "days": {"type": "integer", "description": "за сколько последних дней, по умолчанию 7"},
          "min_amount": {"type": "number"}, "max_amount": {"type": "number"}}),
@@ -328,7 +330,10 @@ class Agent:
                             "who": names.get(it["id"], "вне агента"),
                             "reason": REASON_HUMAN.get(local["reason"], local["reason"]) if local and local["reason"] else None,
                             "what": it.get("description", "")})
-            return {"count": len(out), "payments": out[:40]}
+            by_status: Dict[str, int] = {}
+            for p in out:
+                by_status[p["status"]] = by_status.get(p["status"], 0) + 1
+            return {"count": len(out), "by_status": by_status, "period_days": days, "payments": out[:40]}
 
         async def overview(a: Dict[str, Any]) -> Dict[str, Any]:
             return metrics(store, profile.id, int(a.get("days") or 30))
