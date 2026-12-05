@@ -22,7 +22,7 @@ from .llm import Llm
 from .mcp_client import McpClient
 from .profiles import ProfileRegistry
 from .store import Store
-from .telegram import Telegram
+from .telegram import Messenger, Telegram, WebOutbox
 from .web import build_app
 from .profiles import ShopConfig
 from .yookassa import CancellationReader, Gateway, Gateways
@@ -67,15 +67,17 @@ async def main() -> None:
         tg = Telegram(s.telegram_token, http)
         me = await tg.me()
         await tg.set_commands()
-        billing = Billing(store, gateways, profiles, llm, tg.send, s.owner_chat_ids)
+        outbox = WebOutbox()
+        messenger = Messenger(tg, outbox)  # один интерфейс: Telegram и чат на сайте
+        billing = Billing(store, gateways, profiles, llm, messenger.send, s.owner_chat_ids)
         agent = Agent(store, billing, profiles, llm, s.demo_mode)
         owner_code = _secret("OWNER_CODE")
         if owner_code and len(owner_code) < 12:
             log.warning("OWNER_CODE короче 12 символов — задайте длинный код")
-        bot = Bot(tg, store, profiles, agent, billing, s.default_profile, owner_code, s.demo_mode)
+        bot = Bot(messenger, store, profiles, agent, billing, s.default_profile, owner_code, s.demo_mode)
 
         username: List[str] = [me.get("username", "")]
-        runner = web.AppRunner(build_app(store, profiles, username))
+        runner = web.AppRunner(build_app(store, profiles, username, bot=bot, outbox=outbox))
         await runner.setup()
         await web.TCPSite(runner, s.web_host, s.web_port).start()
         log.info("Рада запущена: бот @%s, профили %s, страница http://%s:%s/, причина отказа через API: %s",

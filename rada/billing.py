@@ -22,7 +22,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from .llm import Llm, LlmError
 from .mcp_client import McpError, McpToolError
-from .metrics import metrics
+from .metrics import metrics, risk_forecast
 from .profiles import REASON_HUMAN, Plan, Profile, ProfileRegistry, fmt_rub
 from .store import Store, iso, now, parse
 from .yookassa import Gateway, Gateways
@@ -121,6 +121,66 @@ class Billing:
         self.store.event(profile.id, "link_sent", sub["chat_id"], plan.price, reason=sub["last_reason"])
         return {"payment_id": pay["id"], "url": pay.get("confirmation_url"), "amount": fmt_rub(plan.price)}
 
+    async def issue_invoice(self, sub_id: int, plan: Plan, period_key: Optional[str] = None) -> Dict[str, Any]:
+        """Счёт для юрлица через MCP create_invoice: корзина, чек на организацию, срок оплаты 3 дня."""
+        sub, profile, _, customer = self._sub_context(sub_id)
+        async with self.lock(sub_id):
+            open_inv = self.store.open_invoice_for(sub_id)
+            if open_inv and open_inv["plan_code"] == plan.code:
+                return {"invoice_id": open_inv["id"], "url": open_inv["url"], "amount": fmt_rub(plan.price)}
+            expires = now() + timedelta(days=3)
+            receipt = profile.build_receipt(customer["email"], plan)
+            receipt["customer"].update({k: v for k, v in (("full_name", sub["company"]), ("inn", sub["inn"])) if v})
+            inv = await self.gw(profile).create_invoice(profile, plan, receipt, expires)
+            self.store.add_invoice(inv["id"], sub_id, plan.code, plan.price, inv.get("status", "pending"),
+                                   inv.get("url"), iso(expires), period_key)
+        self.store.event(profile.id, "invoice_issued", sub["chat_id"], plan.price, company=sub["company"])
+        return {"invoice_id": inv["id"], "url": inv.get("url"), "amount": fmt_rub(plan.price)}
+
+    async def _poll_invoice(self, inv) -> None:
+        sub, profile, _, customer = self._sub_context(inv["subscription_id"])
+        data = await self.gw(profile).get_invoice(inv["id"])
+        status = data.get("status", "pending")
+        if status == inv["status"]:
+            return
+        async with self.lock(sub["id"]):
+            self.store.update_invoice(inv["id"], status=status)
+            if status == "succeeded":
+                await self._invoice_paid(inv, data)
+            elif status == "canceled":
+                self.store.event(profile.id, "invoice_expired", sub["chat_id"], Decimal(inv["amount"]))
+
+    async def _invoice_paid(self, inv, data: Dict[str, Any]) -> None:
+        sub, profile, _, customer = self._sub_context(inv["subscription_id"])
+        plan = profile.plans.get(inv["plan_code"]) or profile.plan(sub["plan_code"])
+        pay = data.get("payment_details") or data.get("payment") or {}
+        pay_id = pay.get("id") or data.get("payment_id") or inv["id"]
+        first = sub["status"] == "pending"
+        start = max(parse(sub["period_end"]) or now(), now()) if sub["status"] == "active" else now()
+        period_end = start + timedelta(days=plan.period_days)
+        self.store.update_subscription(sub["id"], status="active", period_end=iso(period_end), plan_code=plan.code,
+                                       pending_plan=None, billing_mode="invoice", autorenew=1)
+        if not self.store.payment(pay_id):
+            self.store.add_payment(pay_id, sub["id"], "invoice", plan.price, "succeeded", plan_code=plan.code)
+        amount = Decimal(inv["amount"])
+        self.store.event(profile.id, "subscribed" if first else "renewed", sub["chat_id"], amount,
+                         plan=plan.code, via="invoice")
+        await self._safe_notify(sub["chat_id"], f"Счёт оплачен ✅ «{plan.title}» активен до {human_date(period_end)}. "
+                                                "Следующий счёт пришлю сама за 3 дня до окончания.")
+        await self.tell_owners(profile, f"Оплачен счёт {sub['company'] or customer['name']}: {fmt_rub(amount)}.")
+
+    async def _invoice_renewal(self, sub_id: int) -> None:
+        """Юрлицо: за 3 дня до конца периода — новый счёт, без участия менеджера."""
+        sub, profile, plan, customer = self._sub_context(sub_id)
+        if self.store.open_invoice_for(sub_id):
+            return
+        plan = profile.plans.get(sub["pending_plan"] or "") or plan
+        last = self.store.last_paid(sub_id)
+        res = await self.issue_invoice(sub_id, plan, period_key=f"renew#{last['id'] if last else sub['period_end']}")
+        await self._safe_notify(sub["chat_id"], f"Подготовила счёт на продление «{plan.title}» — {res['amount']}. "
+                                                f"Оплатить до {human_date(parse(sub['period_end']))}:",
+                                [[{"text": f"🧾 Счёт на {res['amount']}", "url": res["url"]}]])
+
     async def charge(self, sub_id: int, kind: str) -> Optional[Dict[str, Any]]:
         """Автоплатёж по сохранённой карте. None — списывать нельзя или попытка уже была."""
         async with self.lock(sub_id):
@@ -131,6 +191,9 @@ class Billing:
                 return None
             if kind == "retry" and sub["status"] != "past_due":
                 return None
+            if sub["billing_mode"] == "invoice":
+                return None  # юрлица продлеваются счётом, а не списанием с карты
+            plan = profile.plans.get(sub["pending_plan"] or "") or plan
             # цикл оплаты = последний успешный платёж: одна попытка каждого вида на цикл и номер повтора
             last = self.store.last_paid(sub_id)
             cycle = last["id"] if last else sub["period_end"]
@@ -193,8 +256,8 @@ class Billing:
         first_time = sub["status"] == "pending"
         fields: Dict[str, Any] = dict(status="active", period_end=iso(period_end), payment_method_id=method,
                                       plan_code=plan.code, attempts=0, next_retry_at=None, last_reason=None,
-                                      failed_at=None, agreed_at=None, paused_days=0)
-        if not method:
+                                      failed_at=None, agreed_at=None, paused_days=0, pending_plan=None)
+        if not method and sub["billing_mode"] != "invoice":
             fields["autorenew"] = 0  # карта не сохранилась — автопродлевать нечем
         try:
             card = await self.gw(profile).card(pay["id"])
@@ -347,6 +410,12 @@ class Billing:
         pending = len(self.store.pending_approvals(profile.id))
         lines.append(f"• Возвратов: {m['refunds']} на {fmt_rub(Decimal(str(m['refunds_rub'])))}"
                      + (f", ждут вашего решения: {pending}" if pending else ""))
+        if m.get("retained"):
+            lines.append(f"• Удержала от отмены: {m['retained']} (сохранено {fmt_rub(Decimal(str(m['retained_rub'])))}/мес)")
+        risk = risk_forecast(self.store, self.profiles, profile.id, 7)
+        if risk["count"]:
+            lines.append(f"• Под риском на неделе: {risk['count']} продл. на {fmt_rub(Decimal(str(risk['rub'])))}, "
+                         f"по {risk['handled']} уже работаю")
         lines.append(f"• Чеков зарегистрировано: {m['receipts_ok']}" +
                      (f", не прошли: {m['receipts_failed']} ⚠️" if m["receipts_failed"] else " — все в порядке"))
         lines.append("Вам ничего делать не нужно." if not pending and not m["receipts_failed"]
@@ -378,6 +447,10 @@ class Billing:
             self.store.event(sub["profile_id"], "expired", sub["chat_id"])
         for sub in self.store.expiring_cards(now() + timedelta(days=PREDUNNING_DAYS)):
             await self._guard(f"карта {sub['id']}", self._maybe_warn_card(sub["id"]))
+        for inv in self.store.open_invoices():
+            await self._guard(f"счёт {inv['id']}", self._poll_invoice(inv))
+        for sub in self.store.invoice_renewals_due(now() + timedelta(days=3)):
+            await self._guard(f"счёт на продление {sub['id']}", self._invoice_renewal(sub["id"]))
         for intent in self.store.stuck_intents():
             await self._guard(f"намерение {intent['id']}", self._stuck_intent(intent))
         await self._guard("чеки", self.check_receipts())

@@ -7,6 +7,7 @@ import logging
 import time
 from collections import defaultdict, deque
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any, Deque, Dict, Optional, Set
 
 from . import onboarding
@@ -174,6 +175,25 @@ class Bot:
                 await self.tg.send(chat_id, self.billing.digest_text(profile, int(arg) if arg.isdigit() else 1))
             else:
                 await self.tg.send(chat_id, "Сводка доступна владельцу сервиса.")
+        elif cmd in ("/audit", "/risk"):
+            profile = self._profile_of(chat_id)
+            if not self._is_owner(chat_id, profile):
+                await self.tg.send(chat_id, "Эта команда для владельца сервиса.")
+                return
+            await self.tg.typing(chat_id)
+            h = self.agent._owner_handlers(profile)
+            if cmd == "/audit":
+                res = await h["loss_audit"]({"days": int(arg) if arg.isdigit() else 30})
+                await self.tg.send(chat_id, res.get("report") or res.get("error", "Аудит недоступен"))
+            else:
+                r = await h["revenue_at_risk"]({"days": int(arg) if arg.isdigit() else 7})
+                if not r["count"]:
+                    await self.tg.send(chat_id, f"На ближайшие {r['days']} дн. продлений под риском нет ✅")
+                else:
+                    lines = [f"Под риском {r['count']} продл. на {fmt_rub(Decimal(str(r['rub'])))} за {r['days']} дн.:"]
+                    lines += [f"• {i['renew']} · {i['plan']} · {', '.join(i['risks'])}"
+                              + (" — уже работаю" if i["handled"] else "") for i in r["items"][:10]]
+                    await self.tg.send(chat_id, "\n".join(lines))
         elif cmd == "/connect":
             if not self._may_connect(chat_id):
                 await self.tg.send(chat_id, "Подключение новых сервисов доступно владельцу установки "

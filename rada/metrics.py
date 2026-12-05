@@ -41,6 +41,61 @@ def metrics(store: Store, profile_id: Optional[str], days: int = 30) -> Dict[str
         "refunds": count("refunded"), "refunds_rub": float(total("refunded")),
         "refund_requests": count("refund_requested"),
         "receipts_ok": receipts_ok, "receipts_failed": receipts_bad,
+        "retained": count("retained"), "retained_rub": float(total("retained")),
+        "retention_offered": count("retention_offered"),
+        "invoices": count("invoice_issued"), "self_checks": count("self_check"),
         "llm_calls": int(llm["n"]), "llm_tokens_in": int(llm["ti"]), "llm_tokens_out": int(llm["to_"]),
         "llm_avg_ms": int(llm["ms"]),
     }
+
+
+def last_audit(store: Store, profile_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    import json
+    row = store.one("SELECT * FROM events WHERE kind='audit'" + (" AND profile_id=?" if profile_id else "") +
+                    " ORDER BY id DESC LIMIT 1", *([profile_id] if profile_id else []))
+    if not row:
+        return None
+    d = json.loads(row["data"] or "{}")
+    return {"ts": row["ts"], "canceled_rub": float(row["amount"] or 0), **d}
+
+
+def _card_expires_before(card_exp: Optional[str], when) -> bool:
+    if not card_exp or not when:
+        return False
+    from datetime import datetime
+    year, month = (int(x) for x in card_exp.split("-"))
+    first_after = datetime(year + month // 12, month % 12 + 1, 1, tzinfo=when.tzinfo)
+    return first_after <= when
+
+
+def risk_forecast(store: Store, profiles, profile_id: Optional[str] = None, days: int = 7) -> Dict[str, Any]:
+    """Выручка под риском: продления ближайших N дней и почему они могут сорваться."""
+    from .store import parse
+    items, total, warned = [], Decimal("0"), 0
+    for s in store.upcoming_renewals(now() + timedelta(days=days), profile_id):
+        prof = profiles.profiles.get(s["profile_id"])
+        if prof is None:
+            continue
+        plan = prof.plans.get(s["pending_plan"] or s["plan_code"]) or prof.plans.get(s["plan_code"])
+        if plan is None:
+            continue
+        renew = parse(s["period_end"])
+        risks = []
+        if s["status"] == "past_due":
+            risks.append("уже был отказ — идёт спасение")
+        if s["billing_mode"] != "invoice" and _card_expires_before(s["card_exp"], renew):
+            risks.append("карта истечёт до продления")
+        fails = store.failures_count(s["chat_id"], s["profile_id"])
+        if fails and s["status"] != "past_due":
+            risks.append(f"отказы за 90 дней: {fails}")
+        if s["billing_mode"] == "invoice" and not store.open_invoice_for(s["id"]):
+            risks.append("счёт ещё не выставлен")
+        if not risks:
+            continue
+        if s["warned_at"] or s["agreed_at"]:
+            warned += 1
+        total += plan.price
+        items.append({"plan": plan.title, "amount": float(plan.price), "renew": (renew or now()).date().isoformat(),
+                      "risks": risks, "handled": bool(s["warned_at"] or s["agreed_at"] or s["status"] == "past_due"),
+                      "profile": prof.name})
+    return {"days": days, "count": len(items), "rub": float(total), "handled": warned, "items": items[:30]}

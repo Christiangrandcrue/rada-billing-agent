@@ -76,3 +76,59 @@ class Telegram:
             {"command": "demo", "description": "Демо: промотать время до продления"},
             {"command": "connect", "description": "Подключить свой сервис за минуту"},
         ])
+
+
+WEB_CHAT_BASE = -10 ** 12  # id веб-сессий: отрицательные и большие, с Telegram не пересекаются
+
+
+def is_web_chat(chat_id: int) -> bool:
+    return chat_id <= WEB_CHAT_BASE
+
+
+class WebOutbox:
+    """Сообщения для чата на сайте: агент пишет сюда, страница забирает опросом."""
+
+    def __init__(self, keep: int = 60):
+        self._keep = keep
+        self._seq = 0
+        self._boxes: Dict[int, List[Dict[str, Any]]] = {}
+
+    def push(self, chat_id: int, text: str, buttons: Optional[Sequence[Sequence[Dict[str, str]]]] = None) -> None:
+        self._seq += 1
+        box = self._boxes.setdefault(chat_id, [])
+        box.append({"id": self._seq, "text": text[:4000],
+                    "buttons": [dict(b) for row in (buttons or []) for b in row]})
+        del box[:-self._keep]
+
+    def since(self, chat_id: int, after: int) -> List[Dict[str, Any]]:
+        return [m for m in self._boxes.get(chat_id, []) if m["id"] > after]
+
+
+class Messenger:
+    """Один интерфейс отправки для Telegram и чата на сайте — логика бота общая."""
+
+    def __init__(self, tg: Telegram, web: WebOutbox):
+        self.tg = tg
+        self.web = web
+
+    @property
+    def username(self) -> str:
+        return self.tg.username
+
+    async def send(self, chat_id: int, text: str,
+                   buttons: Optional[Sequence[Sequence[Dict[str, str]]]] = None) -> None:
+        if is_web_chat(chat_id):
+            self.web.push(chat_id, text, buttons)
+        else:
+            await self.tg.send(chat_id, text, buttons)
+
+    async def typing(self, chat_id: int) -> None:
+        if not is_web_chat(chat_id):
+            await self.tg.typing(chat_id)
+
+    async def answer(self, callback_id: str, text: str = "") -> None:
+        if not callback_id.startswith("web"):
+            await self.tg.answer(callback_id, text)
+
+    async def updates(self, offset: int):
+        return await self.tg.updates(offset)

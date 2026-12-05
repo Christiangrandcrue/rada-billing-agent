@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional
 from .billing import Billing, human_date
 from .llm import Llm
 from .profiles import REASON_HUMAN, Profile, ProfileRegistry, fmt_rub
-from .metrics import metrics
+from .audit import audit_text, run_audit
+from .metrics import metrics, risk_forecast
 from .store import Store, iso, now, parse
 
 log = logging.getLogger("rada.agent")
@@ -85,7 +86,16 @@ CUSTOMER_TOOLS = [
         {"reason": {"type": "string", "description": "причина словами клиента"}}, ["reason"]),
     _fn("pause_subscription", "Заморозить подписку (если сервис разрешает): срок продления сдвигается.",
         {"days": {"type": "integer"}}, ["days"]),
-    _fn("cancel_autorenew", "Отключить автопродление: подписка доработает до конца оплаченного срока."),
+    _fn("cancel_autorenew", "Отключить автопродление: подписка доработает до конца оплаченного срока. "
+        "Первый вызов (confirmed=false) может вернуть предложение остаться — передай его клиенту своими словами. "
+        "Только если клиент отказался от предложения — вызови снова с confirmed=true.",
+        {"confirmed": {"type": "boolean"}}),
+    _fn("change_plan", "Сменить тариф со следующего продления (например, на более дешёвый вместо отмены).",
+        {"plan_code": {"type": "string"}}, ["plan_code"]),
+    _fn("issue_invoice", "Выставить счёт для юрлица или ИП (оплата по счёту вместо карты). Нужны название организации "
+        "и ИНН из сообщения клиента; почта для чека должна быть сохранена.",
+        {"plan_code": {"type": "string"}, "company_name": {"type": "string"},
+         "inn": {"type": "string", "description": "10 или 12 цифр"}}, ["plan_code", "company_name", "inn"]),
     _fn("resume_autorenew", "Снова включить автопродление."),
 ]
 
@@ -103,6 +113,10 @@ OWNER_TOOLS = [
     _fn("pending_approvals", "Заявки на возврат, ждущие решения владельца."),
     _fn("failure_reason", "Причина отказа конкретного платежа по его id.", {"payment_id": {"type": "string"}},
         ["payment_id"]),
+    _fn("loss_audit", "Аудит потерь магазина по истории платежей ЮKassa: сколько оплат не прошло, по каким причинам "
+        "и сколько из них агент отработал бы сам.", {"days": {"type": "integer", "description": "по умолчанию 30"}}),
+    _fn("revenue_at_risk", "Выручка под риском: продления ближайших дней, которые могут сорваться, и почему.",
+        {"days": {"type": "integer", "description": "по умолчанию 7"}}),
 ]
 
 
@@ -307,15 +321,82 @@ class Agent:
             end = (parse(s["period_end"]) or now()) + timedelta(days=days)
             store.update_subscription(s["id"], period_end=iso(end), paused_days=int(s["paused_days"] or 0) + days)
             store.event(profile.id, "paused", chat_id, days=days)
+            plan = profile.plans.get(s["plan_code"])
+            if plan:
+                mark_retained(s, plan.price, "заморозка")
             return {"ok": True, "new_renewal_date": human_date(end)}
 
-        async def cancel_autorenew(_: Dict[str, Any]) -> Dict[str, Any]:
+        async def cancel_autorenew(a: Dict[str, Any]) -> Dict[str, Any]:
             s = sub()
             if not s:
                 return {"error": "подписки нет"}
+            plan = profile.plans.get(s["plan_code"])
+            offered = parse(s["retention_offered_at"])
+            recently = offered is not None and now() - offered < timedelta(days=1)
+            if not a.get("confirmed") and not recently and plan is not None:
+                cheaper = sorted((p for p in profile.plans.values() if p.price < plan.price), key=lambda p: p.price)
+                pause_left = profile.pause_max_days - int(s["paused_days"] or 0) if profile.allow_pause else 0
+                if cheaper or pause_left > 0:
+                    # удержание — шаг, заданный кодом: сначала предложить остаться, отменять — только после отказа
+                    store.update_subscription(s["id"], retention_offered_at=iso(now()))
+                    store.event(profile.id, "retention_offered", chat_id, plan.price,
+                                cheaper=cheaper[-1].code if cheaper else None, pause=pause_left)
+                    offer: Dict[str, Any] = {}
+                    if cheaper:
+                        c = cheaper[-1]
+                        offer["cheaper_plan"] = {"code": c.code, "title": c.title, "price": fmt_rub(c.price),
+                                                 "about": c.summary}
+                    if pause_left > 0:
+                        offer["pause_days_max"] = pause_left
+                    return {"offer": offer, "next": "перед отменой предложи клиенту это (тариф дешевле и/или "
+                                                    "заморозку); если откажется — вызови cancel_autorenew с confirmed=true"}
             store.update_subscription(s["id"], autorenew=0, next_retry_at=None)
             store.event(profile.id, "autorenew_off", chat_id)
             return {"ok": True, "works_until": human_date(parse(s["period_end"]))}
+
+        def mark_retained(s, amount: Decimal, how: str) -> None:
+            offered = parse(s["retention_offered_at"])
+            if offered is not None and now() - offered < timedelta(days=1):
+                store.event(profile.id, "retained", chat_id, amount, how=how)
+                store.update_subscription(s["id"], retention_offered_at=None)
+
+        async def change_plan(a: Dict[str, Any]) -> Dict[str, Any]:
+            s = sub()
+            if not s or s["status"] not in ("active", "past_due"):
+                return {"error": "сменить тариф можно у действующей подписки", "next": "предложи оформить тариф"}
+            new = resolve_plan(profile, str(a.get("plan_code", "")))
+            if new is None:
+                return {"error": "нет такого тарифа", "next": "используй код тарифа из списка"}
+            if new.code == s["plan_code"]:
+                return {"error": "это текущий тариф"}
+            store.update_subscription(s["id"], pending_plan=new.code, autorenew=1)
+            store.event(profile.id, "plan_changed", chat_id, new.price, to=new.code, frm=s["plan_code"])
+            mark_retained(s, new.price, "дешевле тариф")
+            return {"ok": True, "new_plan": new.title, "price": fmt_rub(new.price),
+                    "from": human_date(parse(s["period_end"])), "note": "списание по новому тарифу — со следующего продления"}
+
+        async def issue_invoice(a: Dict[str, Any]) -> Dict[str, Any]:
+            customer = store.customer(chat_id)
+            if not customer or not customer["email"]:
+                return {"error": "нет почты для чека", "next": "спроси почту бухгалтерии и вызови save_email"}
+            plan = resolve_plan(profile, str(a.get("plan_code", "")))
+            if plan is None:
+                return {"error": "нет такого тарифа", "next": "уточни тариф"}
+            inn = re.sub(r"\D", "", str(a.get("inn", "")))
+            company = str(a.get("company_name", "")).strip()[:200]
+            if len(inn) not in (10, 12):
+                return {"error": "ИНН должен быть из 10 или 12 цифр", "next": "попроси ИНН ещё раз"}
+            if len(company) < 2:
+                return {"error": "нужно название организации", "next": "спроси название организации"}
+            s = sub()
+            if s and s["status"] in ("active", "past_due") and s["billing_mode"] != "invoice":
+                return {"error": "уже есть подписка с оплатой картой", "next": "предложи сменить способ со следующего периода"}
+            sub_id = s["id"] if s else store.create_subscription(chat_id, profile.id, plan.code)
+            store.update_subscription(sub_id, company=company, inn=inn, plan_code=plan.code)
+            res = await billing.issue_invoice(sub_id, plan)
+            return {"ok": True, "amount": res["amount"], "valid_days": 3,
+                    "_buttons": [{"text": f"🧾 Счёт на {res['amount']}", "url": res["url"]}],
+                    "note": "ссылка на счёт уже прикреплена кнопкой; чек придёт на почту организации"}
 
         async def resume_autorenew(_: Dict[str, Any]) -> Dict[str, Any]:
             s = sub()
@@ -326,7 +407,7 @@ class Agent:
 
         return {f.__name__: f for f in (get_status, list_plans, save_email, start_subscription, pay_now,
                                         new_payment_link, schedule_retry, request_refund, pause_subscription,
-                                        cancel_autorenew, resume_autorenew)}
+                                        cancel_autorenew, resume_autorenew, change_plan, issue_invoice)}
 
     # ------------------------------------------------------------ владелец
     async def reply_owner(self, chat_id: int, profile: Profile, text: str) -> Dict[str, Any]:
@@ -348,6 +429,8 @@ class Agent:
             return {r["id"]: (r["name"] or r["email"] or "клиент") for r in rows}
 
         own_shop = profile.shop is not None  # свой магазин — можно показывать и платежи вне агента
+        # профили из /connect без своего магазина не видят магазин установки
+        chat_scope_is_installation_owner = not profile.id.startswith("c-")
 
         async def find_payments(a: Dict[str, Any]) -> Dict[str, Any]:
             days = int(a.get("days") or 7)
@@ -401,7 +484,20 @@ class Agent:
             return {"reason": info["reason"], "human": REASON_HUMAN.get(info["reason"], info["reason"]),
                     "party": info["party"]}
 
-        return {f.__name__: f for f in (find_payments, overview, subscribers, pending_approvals, failure_reason)}
+        async def loss_audit(a: Dict[str, Any]) -> Dict[str, Any]:
+            if not own_shop and chat_scope_is_installation_owner is False:
+                return {"error": "у этого сервиса нет своего магазина ЮKassa — аудит недоступен"}
+            res = await run_audit(self.billing.gw(profile), int(a.get("days") or 30))
+            store.event(profile.id, "audit", None, res["canceled"]["rub"], canceled=res["canceled"]["n"],
+                        succeeded=res["succeeded"]["n"], agent_n=res["groups"]["retry"]["n"] + res["groups"]["new_card"]["n"],
+                        agent_rub=float(res["groups"]["retry"]["rub"] + res["groups"]["new_card"]["rub"]))
+            return {"report": audit_text(res, profile.name)}
+
+        async def revenue_at_risk(a: Dict[str, Any]) -> Dict[str, Any]:
+            return risk_forecast(store, self.profiles, profile.id, int(a.get("days") or 7))
+
+        return {f.__name__: f for f in (find_payments, overview, subscribers, pending_approvals, failure_reason,
+                                        loss_audit, revenue_at_risk)}
 
     # ------------------------------------------------------------ решение владельца
     async def refund_quote(self, profile: Profile, s) -> Dict[str, Any]:

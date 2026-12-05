@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     warned_at         TEXT,                   -- когда предупредили об истекающей карте
     agreed_at         TEXT,                   -- дата повтора, о которой договорились с клиентом
     paused_days       INTEGER NOT NULL DEFAULT 0,  -- сколько дней заморозки уже использовано в периоде
+    pending_plan      TEXT,                   -- тариф со следующего продления (удержание/смена тарифа)
+    retention_offered_at TEXT,                -- когда предложили остаться (дешевле или заморозка)
+    billing_mode      TEXT NOT NULL DEFAULT 'card',  -- card | invoice (юрлица платят по счёту)
+    company           TEXT,
+    inn               TEXT,
     created_at        TEXT NOT NULL,
     updated_at        TEXT NOT NULL
 );
@@ -61,6 +66,19 @@ CREATE TABLE IF NOT EXISTS payments (
 -- защита от двойного списания: одна попытка каждого вида на период подписки
 CREATE UNIQUE INDEX IF NOT EXISTS uq_payment_attempt ON payments(subscription_id, period_key, kind)
     WHERE period_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS invoices (
+    id              TEXT PRIMARY KEY,
+    subscription_id INTEGER NOT NULL,
+    plan_code       TEXT NOT NULL,
+    amount          TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    url             TEXT,
+    period_key      TEXT,
+    expires_at      TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_invoice_period ON invoices(subscription_id, period_key) WHERE period_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS refunds (
     id             TEXT PRIMARY KEY,
     payment_id     TEXT NOT NULL,
@@ -129,7 +147,10 @@ class Store:
 
     def _migrate(self) -> None:
         """Добавляет колонки, появившиеся после первого запуска стенда."""
-        want = {"subscriptions": [("paused_days", "INTEGER NOT NULL DEFAULT 0")],
+        want = {"subscriptions": [("paused_days", "INTEGER NOT NULL DEFAULT 0"), ("pending_plan", "TEXT"),
+                                  ("retention_offered_at", "TEXT"),
+                                  ("billing_mode", "TEXT NOT NULL DEFAULT 'card'"), ("company", "TEXT"),
+                                  ("inn", "TEXT")],
                 "payments": [("plan_code", "TEXT"), ("url", "TEXT")]}
         for table, cols in want.items():
             have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -212,8 +233,9 @@ class Store:
 
     def lapsed(self, at: datetime) -> List[sqlite3.Row]:
         """Срок вышел, а продлевать не нужно (автопродление выключено)."""
-        return self.all("SELECT * FROM subscriptions WHERE status IN ('active','past_due') AND autorenew=0 "
-                        "AND period_end IS NOT NULL AND period_end<=?", iso(at))
+        return self.all("SELECT * FROM subscriptions WHERE status IN ('active','past_due') AND period_end IS NOT NULL "
+                        "AND ((autorenew=0 AND period_end<=?) OR (billing_mode='invoice' AND period_end<=?))",
+                        iso(at), iso(at - timedelta(days=3)))
 
     # --- платежи ---------------------------------------------------------
     def add_payment(self, payment_id: str, sub_id: int, kind: str, amount: Decimal, status: str,
@@ -316,6 +338,47 @@ class Store:
     def open_refund_request(self, sub_id: int) -> Optional[sqlite3.Row]:
         return self.one("SELECT * FROM approvals WHERE kind='refund' AND status IN ('pending','approved') "
                         "AND CAST(json_extract(payload,'$.sub_id') AS INTEGER)=?", sub_id)
+
+    # --- счета (юрлица) --------------------------------------------------------
+    def add_invoice(self, invoice_id: str, sub_id: int, plan_code: str, amount: Decimal, status: str,
+                    url: Optional[str], expires_at: Optional[str], period_key: Optional[str] = None) -> None:
+        ts = iso(now())
+        self.db.execute("INSERT INTO invoices(id, subscription_id, plan_code, amount, status, url, period_key, "
+                        "expires_at, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        (invoice_id, sub_id, plan_code, f"{amount:.2f}", status, url, period_key, expires_at, ts, ts))
+
+    def invoice(self, invoice_id: str) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM invoices WHERE id=?", invoice_id)
+
+    def open_invoices(self) -> List[sqlite3.Row]:
+        return self.all("SELECT * FROM invoices WHERE status='pending'")
+
+    def open_invoice_for(self, sub_id: int) -> Optional[sqlite3.Row]:
+        return self.one("SELECT * FROM invoices WHERE subscription_id=? AND status='pending' ORDER BY created_at DESC "
+                        "LIMIT 1", sub_id)
+
+    def update_invoice(self, invoice_id: str, **fields: Any) -> None:
+        fields["updated_at"] = iso(now())
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE invoices SET {cols} WHERE id=?", (*fields.values(), invoice_id))
+
+    def invoice_renewals_due(self, horizon: datetime) -> List[sqlite3.Row]:
+        return self.all("SELECT * FROM subscriptions WHERE status='active' AND billing_mode='invoice' AND autorenew=1 "
+                        "AND period_end<=?", iso(horizon))
+
+    def upcoming_renewals(self, horizon: datetime, profile_id: Optional[str] = None) -> List[sqlite3.Row]:
+        sql = ("SELECT * FROM subscriptions WHERE status IN ('active','past_due') AND autorenew=1 "
+               "AND period_end<=?")
+        args: List[Any] = [iso(horizon)]
+        if profile_id:
+            sql += " AND profile_id=?"
+            args.append(profile_id)
+        return self.all(sql + " ORDER BY period_end", *args)
+
+    def failures_count(self, chat_id: int, profile_id: str, days: int = 90) -> int:
+        return int(self.one("SELECT COUNT(*) n FROM events WHERE chat_id=? AND profile_id=? AND kind='failed' "
+                            "AND json_extract(data,'$.pay_kind') IN ('renewal','retry') AND ts>=?",
+                            chat_id, profile_id, iso(now() - timedelta(days=days)))["n"])
 
     # --- журнал и история ----------------------------------------------------
     def event(self, profile_id: str, kind: str, chat_id: Optional[int] = None,

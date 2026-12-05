@@ -108,6 +108,22 @@ class Gateway:
         data = await self.mcp.call("get_payments", args)
         return list((data or {}).get("items", [])) if isinstance(data, dict) else []
 
+    async def list_all_payments(self, max_items: int = 500, **filters: Any) -> List[Dict[str, Any]]:
+        """Все платежи за период, с переходом по страницам (next_cursor)."""
+        args = {k: v for k, v in filters.items() if v not in (None, "")}
+        args["limit"] = 100
+        out: List[Dict[str, Any]] = []
+        while len(out) < max_items:
+            data = await self.mcp.call("get_payments", args)
+            if not isinstance(data, dict):
+                break
+            out.extend(data.get("items", []))
+            cursor = data.get("next_cursor")
+            if not cursor:
+                break
+            args["cursor"] = cursor
+        return out[:max_items]
+
     async def refunded_total(self, payment_id: str) -> Decimal:
         data = await self.mcp.call("get_refunds", {"payment_id": payment_id, "limit": 100})
         items = (data or {}).get("items", []) if isinstance(data, dict) else []
@@ -122,6 +138,20 @@ class Gateway:
             "description": reason[:250],
             "receipt": profile.build_receipt(email, plan, amount),
         })
+
+    async def create_invoice(self, profile: Profile, plan: Plan, receipt: Dict[str, Any], expires) -> Dict[str, Any]:
+        """Счёт со ссылкой (юрлица, ИП): корзина и чек на организацию."""
+        return await self.mcp.call("create_invoice", {
+            "amount": self._amount(plan.price, profile.receipt.currency),
+            "cart": [{"description": f"Подписка «{plan.title}», {plan.period_days} дн."[:128],
+                      "price": self._amount(plan.price, profile.receipt.currency), "quantity": 1}],
+            "description": f"{profile.name}: счёт за «{plan.title}»"[:128],
+            "expires_at": expires.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+            "receipt": receipt,
+        })
+
+    async def get_invoice(self, invoice_id: str) -> Dict[str, Any]:
+        return await self.mcp.call("get_invoice", {"id": invoice_id})
 
     async def get_refund(self, refund_id: str) -> Dict[str, Any]:
         return await self.mcp.call("get_refund", {"id": refund_id})

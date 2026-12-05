@@ -100,3 +100,31 @@ class LostResponseGateway(FakeGateway):
         await super().charge_saved_card(profile, plan, email, payment_method_id)
         from rada.mcp_client import McpError
         raise McpError("timeout")
+
+
+class InvoiceGateway(FakeGateway):
+    def __init__(self):
+        super().__init__()
+        self.invoices = {}
+
+    async def create_invoice(self, profile, plan, receipt, expires):
+        self.calls.append("create_invoice")
+        assert receipt["customer"].get("inn")
+        iid = f"in-{len(self.invoices) + 1}"
+        self.invoices[iid] = {"id": iid, "status": "pending", "url": f"https://pay.test/{iid}"}
+        return dict(self.invoices[iid])
+
+    async def get_invoice(self, iid):
+        return dict(self.invoices[iid])
+
+    async def list_all_payments(self, max_items=500, **kw):
+        return [
+            {"id": "a", "status": "succeeded", "amount": {"value": "1000.00"}},
+            {"id": "b", "status": "canceled", "amount": {"value": "500.00"}},
+            {"id": "c", "status": "canceled", "amount": {"value": "300.00"}},
+            {"id": "d", "status": "canceled", "amount": {"value": "200.00"}},
+        ]
+
+    async def cancellation(self, pid):
+        return {"b": {"reason": "insufficient_funds"}, "c": {"reason": "card_expired"},
+                "d": {"reason": "expired_on_confirmation"}}.get(pid)
