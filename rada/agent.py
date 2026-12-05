@@ -27,18 +27,22 @@ log = logging.getLogger("rada.agent")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Zа-яА-Я]{2,}$")
 
 
-# Заявления о выполненном действии → инструмент, который должен был быть вызван в этом же ответе.
+# Заявления агента → какой инструмент за ними стоит. ACTION («заморозила», «перенесла») — подкрепляется только
+# выполнением инструмента в этом же ответе; STATE («заморожена», «запланировано») — ещё и текущим состоянием.
+ACTION, STATE = True, False
 CLAIMS = [
-    (re.compile(r"(оформил[аи]?|передал[аи]?|отправил[аи]?)\s+заявк|заявк\w*\s+(\w+\s+){0,3}(оформлен|передан|отправлен|ушл)",
-                re.I), "request_refund"),
-    (re.compile(r"(запланирова|перенесл|перенёс|назначил[аи]?\s+повтор)", re.I), "schedule_retry"),
-    (re.compile(r"(заморозил[аи]?|заморожен)", re.I), "pause_subscription"),
+    (re.compile(r"(оформил[аи]?|передал[аи]?|отправил[аи]?)\s+(вам\s+|тебе\s+)?заявк", re.I), "request_refund", ACTION),
+    (re.compile(r"заявк\w*\s+(\w+\s+){0,3}(оформлен|передан|отправлен|ушл)", re.I), "request_refund", STATE),
+    (re.compile(r"(запланировал[аи]?|перенесл[аи]|перенёс|назначил[аи]?\s+повтор)", re.I), "schedule_retry", ACTION),
+    (re.compile(r"запланирован", re.I), "schedule_retry", STATE),
+    (re.compile(r"заморозил[аи]?", re.I), "pause_subscription", ACTION),
+    (re.compile(r"заморожен", re.I), "pause_subscription", STATE),
+    (re.compile(r"(отключил[аи]?|выключил[аи]?)\s+(\w+\s+)?автопродлени", re.I), "cancel_autorenew", ACTION),
+    (re.compile(r"автопродлени\w*\s+(\w+\s+)?(отключен|выключен)", re.I), "cancel_autorenew", STATE),
     (re.compile(r"возврат\w*\s+(\S+\s+){0,5}(проведён|проведен|выплачен|выполнен|завершён|завершен)|"
-                r"деньги\s+(\S+\s+){0,3}(выплачены|возвращены|ушли)", re.I), "refund_done"),
+                r"деньги\s+(\S+\s+){0,3}(выплачены|возвращены|ушли)", re.I), "refund_done", STATE),
     (re.compile(r"(тариф|подписк)\w*\s+(«[^»]{1,30}»\s+)?(\S+\s+){0,4}(подключ[её]н|активирован|активна|оформлен)|"
-                r"(подключила|активировала|оформила)\s+(вам\s+|тебе\s+)?(тариф|подписку)", re.I), "subscription_active"),
-    (re.compile(r"автопродлени\w*\s+(отключен|выключен)|(отключил[аи]?|выключил[аи]?)\s+автопродлени", re.I),
-     "cancel_autorenew"),
+                r"(подключила|активировала|оформила)\s+(вам\s+|тебе\s+)?(тариф|подписку)", re.I), "subscription_active", STATE),
 ]
 
 
@@ -48,10 +52,11 @@ CANCEL_INTENT = re.compile(r"(отмен|отключ|откаж|отписа|у
 def unbacked_claims(text: str, actions: List[Dict[str, Any]], backed: Optional[set] = None) -> List[str]:
     """Агент не должен сообщать о действии, которого не было. Заявление подкреплено, если инструмент
     реально выполнил действие в этом ответе (done) или состояние уже такое (backed)."""
-    done = {a["tool"] for a in actions if a.get("done")} | set(backed or ())
-    out = []
-    for rx, tool in CLAIMS:
-        if tool in done:
+    done = {a["tool"] for a in actions if a.get("done")}
+    state = set(backed or ())
+    out: List[str] = []
+    for rx, tool, kind in CLAIMS:
+        if tool in done or tool in out or (kind is STATE and tool in state):
             continue
         for m in rx.finditer(text or ""):
             before = (text or "")[max(0, m.start() - 4):m.start()].lower()

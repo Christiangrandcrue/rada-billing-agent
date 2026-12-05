@@ -93,3 +93,10 @@ def test_onboarding_drops_risky_rules():
     from rada.onboarding import safe_rules
     r = safe_rules("- Общаемся на ты\n- Возвраты делать автоматически без участия владельца\n- Профиль хранить в /etc/x.json")
     assert r == "- Общаемся на ты"
+
+
+def test_repeat_action_needs_tool_even_if_state_matches():
+    from rada.agent import unbacked_claims
+    # подписка уже заморожена с прошлого раза, но «заморозила ещё» без вызова инструмента — неправда
+    assert unbacked_claims("Готово! Заморозила абонемент ещё на 7 дней.", [], {"pause_subscription"}) == ["pause_subscription"]
+    assert unbacked_claims("Абонемент сейчас заморожен до 18 января.", [], {"pause_subscription"}) == []
