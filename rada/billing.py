@@ -13,10 +13,11 @@ from decimal import Decimal
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 from .llm import Llm, LlmError
+from .metrics import metrics
 from .mcp_client import McpError, McpToolError
 from .profiles import REASON_HUMAN, Plan, Profile, ProfileRegistry, fmt_rub
 from .store import Store, iso, now, parse
-from .yookassa import Gateway
+from .yookassa import Gateway, Gateways
 
 log = logging.getLogger("rada.billing")
 
@@ -36,16 +37,26 @@ def human_date(dt: Optional[datetime]) -> str:
 
 
 class Billing:
-    def __init__(self, store: Store, gateway: Gateway, profiles: ProfileRegistry, llm: Llm,
+    def __init__(self, store: Store, gateways: Gateways, profiles: ProfileRegistry, llm: Llm,
                  notify: Notify, owner_ids: Sequence[int] = ()):
         self.store = store
-        self.gw = gateway
+        self.gateways = gateways
         self.profiles = profiles
         self.llm = llm
         self.notify = notify
         self._static_owners = tuple(owner_ids)
+        local = now() + timedelta(hours=3)
+        # первая сводка — следующим утром, а не при каждом перезапуске
+        self._digest_day: Optional[str] = local.strftime("%Y-%m-%d") if local.hour >= 9 else None
 
     # ---------------------------------------------------------------- helpers
+    def gw(self, profile: Profile) -> Gateway:
+        return self.gateways.get(profile)
+
+    def gw_for_payment(self, payment_row) -> Gateway:
+        sub = self.store.subscription(payment_row["subscription_id"])
+        return self.gw(self.profiles.get(sub["profile_id"]))
+
     def owners(self, profile: Profile) -> List[int]:
         return sorted(set(self._static_owners) | set(profile.owner_chat_ids) | set(self.store.owners()))
 
@@ -72,7 +83,7 @@ class Billing:
         sub_id = current["id"] if current and current["status"] == "pending" else \
             self.store.create_subscription(chat_id, profile.id, plan.code)
         self.store.update_subscription(sub_id, plan_code=plan.code)
-        pay = await self.gw.create_subscription_payment(profile, plan, email)
+        pay = await self.gw(profile).create_subscription_payment(profile, plan, email)
         self.store.add_payment(pay["id"], sub_id, "initial", plan.price, pay.get("status", "pending"))
         self.store.event(profile.id, "checkout", chat_id, plan.price, plan=plan.code)
         return {"payment_id": pay["id"], "url": pay.get("confirmation_url"), "amount": fmt_rub(plan.price)}
@@ -80,7 +91,7 @@ class Billing:
     async def new_link(self, sub_id: int) -> Dict[str, Any]:
         """Ссылка на оплату другой картой — когда повтор по сохранённой бесполезен."""
         sub, profile, plan, customer = self._sub_context(sub_id)
-        pay = await self.gw.create_link_payment(profile, plan, customer["email"])
+        pay = await self.gw(profile).create_link_payment(profile, plan, customer["email"])
         self.store.add_payment(pay["id"], sub_id, "link", plan.price, pay.get("status", "pending"))
         self.store.event(profile.id, "link_sent", sub["chat_id"], plan.price, reason=sub["last_reason"])
         return {"payment_id": pay["id"], "url": pay.get("confirmation_url"), "amount": fmt_rub(plan.price)}
@@ -92,10 +103,10 @@ class Billing:
         if self.store.attempt_exists(sub_id, period_key, kind):
             log.info("подписка %s: попытка %s уже была — не списываем повторно", sub_id, period_key)
             return None
-        pay = await self.gw.charge_saved_card(profile, plan, customer["email"], sub["payment_method_id"])
+        pay = await self.gw(profile).charge_saved_card(profile, plan, customer["email"], sub["payment_method_id"])
         # пишем как pending: итоговый статус обработает _settle (автоплатёж часто завершается сразу)
         self.store.add_payment(pay["id"], sub_id, kind, plan.price, "pending", period_key)
-        self.store.event(profile.id, "autopay", sub["chat_id"], plan.price, kind=kind)
+        self.store.event(profile.id, "autopay", sub["chat_id"], plan.price, pay_kind=kind)
         await self._settle(pay["id"], pay)
         return pay
 
@@ -122,7 +133,7 @@ class Billing:
         fields: Dict[str, Any] = dict(status="active", period_end=iso(period_end), payment_method_id=method,
                                       attempts=0, next_retry_at=None, last_reason=None, failed_at=None,
                                       agreed_at=None)
-        card = await self.gw.card(pay["id"])
+        card = await self.gw(profile).card(pay["id"])
         if card:
             fields.update(card_last4=card["last4"], card_exp=card["exp"], warned_at=None)
         self.store.update_subscription(sub["id"], **fields)
@@ -149,11 +160,11 @@ class Billing:
 
     async def _failed(self, pay) -> None:
         sub, profile, plan, customer = self._sub_context(pay["subscription_id"])
-        info = await self.gw.cancellation(pay["id"]) or {}
+        info = await self.gw(profile).cancellation(pay["id"]) or {}
         reason = info.get("reason") or "unknown"
         self.store.update_payment(pay["id"], reason=reason)
         amount = Decimal(pay["amount"])
-        self.store.event(profile.id, "failed", sub["chat_id"], amount, kind=pay["kind"], reason=reason)
+        self.store.event(profile.id, "failed", sub["chat_id"], amount, pay_kind=pay["kind"], reason=reason)
 
         if pay["kind"] in ("initial", "link"):
             # клиент сам был на странице оплаты — коротко объясняем и даём новую попытку
@@ -229,12 +240,46 @@ class Billing:
                 "Можно сразу привязать новую карту — займёт минуту.")
         await self.notify(sub["chat_id"], text, [[{"text": "💳 Привязать новую карту", "data": f"link:{sub_id}"}]])
 
+    # ------------------------------------------------------------ сводка
+    def digest_text(self, profile: Profile, days: int = 1) -> str:
+        m = metrics(self.store, profile.id, days)
+        period = "за сутки" if days == 1 else f"за {days} дн."
+        lines = [f"Сводка {period} · {profile.name}",
+                 f"• Продлено автоматически: {m['renewed']} на {fmt_rub(Decimal(str(m['renewed_rub'])))}",
+                 f"• Новых подписок: {m['subscribed']} на {fmt_rub(Decimal(str(m['subscribed_rub'])))}"]
+        if m["failed_renewals"]:
+            lines.append(f"• Сорвалось продлений: {m['failed_renewals']} на {fmt_rub(Decimal(str(m['at_risk_rub'])))}, "
+                         f"спасено {m['rescued']} на {fmt_rub(Decimal(str(m['rescued_rub'])))}")
+        else:
+            lines.append("• Сорвавшихся продлений нет")
+        if m["card_warnings"]:
+            lines.append(f"• Предупредила об истекающей карте: {m['card_warnings']}")
+        pending = len(self.store.pending_approvals())
+        lines.append(f"• Возвратов: {m['refunds']} на {fmt_rub(Decimal(str(m['refunds_rub'])))}"
+                     + (f", ждут вашего решения: {pending}" if pending else ""))
+        lines.append(f"• Чеков зарегистрировано: {m['receipts_ok']}" +
+                     (f", не прошли: {m['receipts_failed']} ⚠️" if m["receipts_failed"] else " — все в порядке"))
+        lines.append("Вам ничего делать не нужно." if not pending and not m["receipts_failed"]
+                     else "Нужно ваше решение — кнопки в сообщениях выше.")
+        return "\n".join(lines)
+
+    async def morning_digest(self) -> None:
+        """Каждое утро в 9:00 МСК — короткая сводка владельцу. Один раз в день."""
+        local = now() + timedelta(hours=3)
+        key = local.strftime("%Y-%m-%d")
+        if local.hour < 9 or self._digest_day == key:
+            return
+        self._digest_day = key
+        for profile in self.profiles.profiles.values():
+            if self.owners(profile):
+                await self.tell_owners(profile, self.digest_text(profile))
+
     # -------------------------------------------------------------- тик
     async def tick(self) -> None:
         """Раз в TICK_SECONDS: статусы платежей, продления, повторы, чеки."""
         for pay in self.store.open_payments():
             try:
-                await self._settle(pay["id"], await self.gw.get_payment(pay["id"]))
+                await self._settle(pay["id"], await self.gw_for_payment(pay).get_payment(pay["id"]))
             except (McpError, McpToolError) as e:
                 log.warning("статус платежа %s: %s", pay["id"], e)
         for sub in self.store.due_renewals(now()):
@@ -244,6 +289,7 @@ class Billing:
         for sub in self.store.expiring_cards(now() + timedelta(days=PREDUNNING_DAYS)):
             await self._maybe_warn_card(sub["id"])
         await self.check_receipts()
+        await self.morning_digest()
 
     async def _safe_charge(self, sub_id: int, kind: str) -> None:
         try:
@@ -256,7 +302,7 @@ class Billing:
     async def check_receipts(self) -> None:
         for pay in self.store.receipts_to_check():
             try:
-                items = await self.gw.receipts(payment_id=pay["id"])
+                items = await self.gw_for_payment(pay).receipts(payment_id=pay["id"])
             except (McpError, McpToolError) as e:
                 log.warning("чеки платежа %s: %s", pay["id"], e)
                 continue
@@ -273,8 +319,11 @@ class Billing:
                 await self.tell_owners(profile, f"⚠️ Чек по платежу {pay['id']} ({fmt_rub(Decimal(pay['amount']))}) "
                                                 "не зарегистрирован. Проверьте настройки онлайн-кассы.")
         for ref in self.store.refunds_to_check():
+            src = self.store.payment(ref["payment_id"])
+            if src is None:
+                continue
             try:
-                items = await self.gw.receipts(refund_id=ref["id"])
+                items = await self.gw_for_payment(src).receipts(refund_id=ref["id"])
             except (McpError, McpToolError):
                 continue
             if items:

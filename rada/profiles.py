@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -56,6 +57,16 @@ class ReceiptConfig:
 
 
 @dataclass(frozen=True)
+class ShopConfig:
+    """Свой магазин ЮKassa у клиента. Нет секции shop — работает магазин из настроек установки."""
+
+    mcp_token_file: str
+    shop_id: str = ""
+    api_secret_file: str = ""
+    mcp_url: str = ""
+
+
+@dataclass(frozen=True)
 class RetryPolicy:
     """Как поступать при отказе автосписания — по коду причины от ЮKassa."""
 
@@ -85,6 +96,7 @@ class Profile:
     pause_max_days: int = 0
     owner_chat_ids: Tuple[int, ...] = ()
     greeting: str = ""
+    shop: Optional[ShopConfig] = None
 
     def plan(self, code: str) -> Plan:
         if code not in self.plans:
@@ -157,7 +169,10 @@ def _tactics(raw: Optional[Dict[str, Any]]) -> Dict[str, Tuple[str, Tuple[int, .
 
 
 def load_profile(path: Path) -> Profile:
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return profile_from_dict(yaml.safe_load(path.read_text(encoding="utf-8")), path.name)
+
+
+def profile_from_dict(raw: Dict[str, Any], source: str = "profile") -> Profile:
     rc = raw.get("receipt", {})
     plans: Dict[str, Plan] = {}
     for p in raw["plans"]:
@@ -169,11 +184,16 @@ def load_profile(path: Path) -> Profile:
             summary=str(p.get("summary", "")),
         )
         if plan.price <= 0:
-            raise ValueError(f"{path.name}: цена тарифа {plan.code} должна быть больше нуля")
+            raise ValueError(f"{source}: цена тарифа {plan.code} должна быть больше нуля")
         plans[plan.code] = plan
     retry = raw.get("retry", {})
     refund = raw.get("refund", {})
     pause = raw.get("pause", {})
+    shop_raw = raw.get("shop") or None
+    shop = ShopConfig(mcp_token_file=os.path.expandvars(str(shop_raw["mcp_token_file"])),
+                      shop_id=str(shop_raw.get("shop_id", "")),
+                      api_secret_file=os.path.expandvars(str(shop_raw.get("api_secret_file", ""))),
+                      mcp_url=str(shop_raw.get("mcp_url", ""))) if shop_raw else None
     return Profile(
         id=str(raw["id"]),
         name=str(raw["name"]),
@@ -198,22 +218,28 @@ def load_profile(path: Path) -> Profile:
         pause_max_days=int(pause.get("max_days", 0)),
         owner_chat_ids=tuple(int(x) for x in raw.get("owner_chat_ids", []) or []),
         greeting=str(raw.get("greeting", "")),
+        shop=shop,
     )
 
 
 class ProfileRegistry:
-    """Все профили из папки. Подключить клиента = положить файл и перезапустить (или /reload)."""
+    """Все профили из папок. Подключить клиента = положить файл (или собрать его в боте через /connect)."""
 
-    def __init__(self, directory: str):
+    def __init__(self, directory: str, generated_dir: Optional[str] = None):
         self.directory = Path(directory)
+        self.generated = Path(generated_dir) if generated_dir else None
+        if self.generated:
+            self.generated.mkdir(parents=True, exist_ok=True)
         self.profiles: Dict[str, Profile] = {}
         self.reload()
 
     def reload(self) -> List[str]:
         found: Dict[str, Profile] = {}
-        for path in sorted(self.directory.glob("*.yaml")):
-            prof = load_profile(path)
-            found[prof.id] = prof
+        dirs = [self.directory] + ([self.generated] if self.generated else [])
+        for d in dirs:
+            for path in sorted(d.glob("*.yaml")):
+                prof = load_profile(path)
+                found[prof.id] = prof
         if not found:
             raise RuntimeError(f"в {self.directory} нет ни одного профиля")
         self.profiles = found

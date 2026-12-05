@@ -1,0 +1,53 @@
+import pytest
+
+from rada.mcp_client import parse_sse, tool_result_payload
+from rada.onboarding import OnboardingError, validate_draft
+from rada.profiles import ProfileRegistry, fmt_rub, money
+
+
+def test_parse_sse_picks_matching_id():
+    body = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"a":1}}\n\ndata: {"jsonrpc":"2.0","id":2,"result":{"b":2}}\n\n'
+    assert parse_sse(body, 2)["result"] == {"b": 2}
+
+
+def test_tool_payload_json_text():
+    res = {"content": [{"type": "text", "text": '{"id": "x", "status": "pending"}'}]}
+    assert tool_result_payload(res) == {"id": "x", "status": "pending"}
+
+
+def test_receipt_matches_plan(monkeypatch, tmp_path):
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    reg = ProfileRegistry("profiles")
+    for prof in reg.profiles.values():
+        for plan in prof.plans.values():
+            r = prof.build_receipt("a@b.ru", plan)
+            assert r["items"][0]["amount"]["value"] == f"{plan.price:.2f}"
+            assert r["internet"] is True and r["customer"]["email"] == "a@b.ru"
+
+
+def test_profiles_differ_without_code(monkeypatch, tmp_path):
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    reg = ProfileRegistry("profiles")
+    a, s = reg.get("assorta"), reg.get("school")
+    assert a.retry.for_reason("insufficient_funds")[0] == "retry"
+    assert s.retry.for_reason("insufficient_funds")[0] == "new_link"
+    assert s.allow_pause and not a.allow_pause
+    assert s.shop is not None and s.shop.mcp_token_file.startswith(str(tmp_path))
+
+
+def test_money_format():
+    assert fmt_rub(money("1990")) == "1 990 ₽"
+
+
+def test_onboarding_rejects_no_prices():
+    with pytest.raises(OnboardingError):
+        validate_draft({"name": "Йога", "plans": []}, 1)
+
+
+def test_onboarding_clamps_and_generates_ids():
+    d = validate_draft({"name": "Йога", "plans": [{"title": "8 занятий", "price": 4500, "period_days": 30},
+                                                  {"title": "Плохой", "price": -5}],
+                        "max_attempts": 99, "pause_allowed": True, "pause_max_days": 400}, 7)
+    assert d["id"].startswith("c-") and [p["code"] for p in d["plans"]] == ["p1"]
+    assert d["retry"]["max_attempts"] == 4 and d["pause"]["max_days"] == 60
+    assert d["owner_chat_ids"] == [7]

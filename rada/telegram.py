@@ -74,4 +74,5 @@ class Telegram:
             {"command": "status", "description": "Моя подписка"},
             {"command": "plans", "description": "Тарифы"},
             {"command": "demo", "description": "Демо: промотать время до продления"},
+            {"command": "connect", "description": "Подключить свой сервис за минуту"},
         ])

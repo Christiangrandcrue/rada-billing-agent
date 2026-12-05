@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import signal
+from pathlib import Path
 from typing import List
 
 import aiohttp
@@ -23,7 +24,8 @@ from .profiles import ProfileRegistry
 from .store import Store
 from .telegram import Telegram
 from .web import build_app
-from .yookassa import CancellationReader, Gateway
+from .profiles import ShopConfig
+from .yookassa import CancellationReader, Gateway, Gateways
 
 log = logging.getLogger("rada")
 
@@ -48,17 +50,25 @@ async def main() -> None:
         raise SystemExit(f"Не задан {missing} (см. .env.example)")
 
     store = Store(s.db_path)
-    profiles = ProfileRegistry(s.profiles_dir)
+    profiles = ProfileRegistry(s.profiles_dir, os.path.join(os.path.dirname(s.db_path) or ".", "profiles"))
     async with aiohttp.ClientSession() as http:
         mcp = McpClient(s.mcp_url, s.mcp_token, http)
         await mcp.connect()
         gateway = Gateway(mcp, CancellationReader(s.shop_id, s.api_secret, http))
+
+        def shop_gateway(shop: ShopConfig) -> Gateway:
+            token = Path(shop.mcp_token_file).read_text(encoding="utf-8").strip()
+            secret = Path(shop.api_secret_file).read_text(encoding="utf-8").strip() if shop.api_secret_file else ""
+            return Gateway(McpClient(shop.mcp_url or s.mcp_url, token, http),
+                           CancellationReader(shop.shop_id, secret, http))
+
+        gateways = Gateways(gateway, shop_gateway)
         llm = Llm(s.llm_base_url, s.llm_api_key, s.llm_model, http, store)
         tg = Telegram(s.telegram_token, http)
         me = await tg.me()
         await tg.set_commands()
-        billing = Billing(store, gateway, profiles, llm, tg.send, s.owner_chat_ids)
-        agent = Agent(store, gateway, billing, profiles, llm, s.demo_mode)
+        billing = Billing(store, gateways, profiles, llm, tg.send, s.owner_chat_ids)
+        agent = Agent(store, billing, profiles, llm, s.demo_mode)
         bot = Bot(tg, store, profiles, agent, billing, s.default_profile,
                   os.environ.get("OWNER_CODE", ""), s.demo_mode)
 

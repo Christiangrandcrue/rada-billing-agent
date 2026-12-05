@@ -14,7 +14,9 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 
 from .mcp_client import McpClient
-from .profiles import Plan, Profile
+from typing import Callable
+
+from .profiles import Plan, Profile, ShopConfig
 
 log = logging.getLogger("rada.yookassa")
 
@@ -134,3 +136,19 @@ class Gateway:
 
     async def card(self, payment_id: str) -> Optional[Dict[str, str]]:
         return await self.reader.card(payment_id)
+
+
+class Gateways:
+    """Одна установка — много магазинов: у каждого клиента может быть свой MCP-токен и свой магазин."""
+
+    def __init__(self, default: Gateway, factory: Callable[[ShopConfig], Gateway]):
+        self.default = default
+        self._factory = factory
+        self._cache: Dict[str, Gateway] = {}
+
+    def get(self, profile: Profile) -> Gateway:
+        if profile.shop is None:
+            return self.default
+        if profile.id not in self._cache:
+            self._cache[profile.id] = self._factory(profile.shop)
+        return self._cache[profile.id]

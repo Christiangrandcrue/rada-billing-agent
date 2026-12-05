@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from aiohttp import web
 
-from .agent import metrics
+from .metrics import metrics
 from .billing import human_date
 from .profiles import REASON_HUMAN, ProfileRegistry, fmt_rub
 from .store import Store, parse
@@ -26,7 +26,7 @@ def describe(e: Dict[str, Any], profiles: ProfileRegistry) -> Optional[str]:
         return f"Оформлена подписка на {amount}, карта сохранена для автопродления"
     if k == "renewed":
         return f"Автопродление прошло: {amount} списано по сохранённой карте, без участия человека"
-    if k == "failed" and d.get("kind") in ("renewal", "retry"):
+    if k == "failed" and d.get("pay_kind") in ("renewal", "retry"):
         return f"Автосписание {amount} отклонено банком: {reason}"
     if k == "tactic":
         when = f", повтор {human_date(parse(d['retry_at']))}" if d.get("retry_at") else ""
@@ -53,6 +53,8 @@ def describe(e: Dict[str, Any], profiles: ProfileRegistry) -> Optional[str]:
         return f"Подписка заморожена на {d.get('days')} дн. вместо возврата"
     if k == "autorenew_off":
         return "Клиент отключил автопродление"
+    if k == "client_connected":
+        return f"Подключён новый клиент по описанию владельца: {d.get('plans')} тариф(а), без изменения кода"
     if k == "demo_fast_forward":
         return "Демо: время промотано до даты продления"
     return None

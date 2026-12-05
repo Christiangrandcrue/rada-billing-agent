@@ -1,0 +1,117 @@
+"""Подключение нового клиента без разработки: владелец описывает бизнес обычным текстом,
+модель собирает профиль (тарифы, тон, правила), код проверяет его, владелец подтверждает.
+
+Модель предлагает — код валидирует: цены, сроки и политики проходят жёсткие проверки,
+а id профиля и коды тарифов генерирует код, а не модель.
+"""
+from __future__ import annotations
+
+import json
+import re
+import secrets
+from pathlib import Path
+from typing import Any, Dict, List
+
+import yaml
+
+from .llm import Llm
+from .profiles import Profile, fmt_rub, money, profile_from_dict
+
+MAX_GENERATED = 30
+
+PROMPT = """Ты настраиваешь ИИ-агента по оплатам подписки для нового бизнеса. Владелец описал бизнес:
+\"\"\"{text}\"\"\"
+Верни ТОЛЬКО JSON такого вида:
+{{"name": "короткое название бизнеса",
+  "about": "чем занимается, одно предложение",
+  "greeting": "приветствие агента клиенту, 1–2 предложения, от имени Рады",
+  "voice": "тон общения с клиентами (на ты/на вы, стиль), 1–2 предложения",
+  "rules": "3–5 правил процесса оплат и возвратов этого бизнеса, каждое с новой строки и с '- '",
+  "plans": [{{"title": "название тарифа", "price": 1990, "period_days": 30, "summary": "что входит"}}],
+  "refund_mode": "prorate" или "full",
+  "pause_allowed": true/false, "pause_max_days": 0-60,
+  "max_attempts": 1-4, "max_delay_days": 1-10}}
+Правила: цены и сроки бери только из описания; если цены не названы — не выдумывай, верни "plans": [].
+Если про возвраты ничего не сказано — "refund_mode": "prorate". Заморозка — только если владелец её упомянул."""
+
+
+class OnboardingError(ValueError):
+    pass
+
+
+def _clip(value: Any, limit: int) -> str:
+    return str(value or "").strip()[:limit]
+
+
+def validate_draft(raw: Dict[str, Any], owner_chat_id: int) -> Dict[str, Any]:
+    plans: List[Dict[str, Any]] = []
+    for i, p in enumerate(raw.get("plans") or [], start=1):
+        try:
+            price = money(p.get("price"))
+            days = int(p.get("period_days") or 30)
+        except Exception:
+            continue
+        if not 0 < price <= 1_000_000 or not 1 <= days <= 366:
+            continue
+        plans.append({"code": f"p{i}", "title": _clip(p.get("title"), 60) or f"Тариф {i}",
+                      "price": float(price), "period_days": days, "summary": _clip(p.get("summary"), 120)})
+    if not plans:
+        raise OnboardingError("в описании не нашлось тарифов с ценами — напишите, сколько стоит подписка и на какой срок")
+    if len(plans) > 6:
+        plans = plans[:6]
+    name = _clip(raw.get("name"), 60) or "Новый сервис"
+    return {
+        "id": "c-" + secrets.token_hex(3),
+        "name": name,
+        "about": _clip(raw.get("about"), 200),
+        "greeting": _clip(raw.get("greeting"), 400) or f"Здравствуйте! Я Рада, помогаю с оплатой подписки «{name}».",
+        "voice": _clip(raw.get("voice"), 400) or "На «вы», дружелюбно и коротко.",
+        "rules": _clip(raw.get("rules"), 1500),
+        "plans": plans,
+        "receipt": {"tax_system_code": 1, "vat_code": 1, "payment_subject": "service",
+                    "payment_mode": "full_payment", "currency": "RUB"},
+        "retry": {"max_attempts": max(1, min(4, int(raw.get("max_attempts") or 3))),
+                  "max_delay_days": max(1, min(10, int(raw.get("max_delay_days") or 7)))},
+        "refund": {"mode": "full" if raw.get("refund_mode") == "full" else "prorate"},
+        "pause": {"allowed": bool(raw.get("pause_allowed")),
+                  "max_days": max(0, min(60, int(raw.get("pause_max_days") or 0)))},
+        "owner_chat_ids": [owner_chat_id],
+    }
+
+
+async def draft_profile(llm: Llm, text: str, owner_chat_id: int) -> Dict[str, Any]:
+    reply = await llm.write("Ты аккуратно извлекаешь настройки бизнеса в JSON. Никаких пояснений, только JSON.",
+                            PROMPT.format(text=text[:3000]), "onboarding")
+    match = re.search(r"\{.*\}", reply, re.S)
+    if not match:
+        raise OnboardingError("не получилось разобрать описание — попробуйте написать подробнее")
+    try:
+        raw = json.loads(match.group(0))
+    except ValueError as e:
+        raise OnboardingError("не получилось разобрать описание — попробуйте ещё раз") from e
+    draft = validate_draft(raw, owner_chat_id)
+    profile_from_dict(draft, "черновик")  # тот же загрузчик, что и для файлов: если не загрузится — не сохраним
+    return draft
+
+
+def preview(draft: Dict[str, Any]) -> str:
+    plans = "\n".join(f"• {p['title']} — {fmt_rub(money(p['price']))} за {p['period_days']} дн." for p in draft["plans"])
+    refund = "пропорционально неиспользованным дням" if draft["refund"]["mode"] == "prorate" else "полный за неначатый период"
+    pause = f"да, до {draft['pause']['max_days']} дн." if draft["pause"]["allowed"] else "нет"
+    return (f"Вот как я буду работать для «{draft['name']}»:\n\n{plans}\n\n"
+            f"Тон: {draft['voice']}\nВозврат: {refund}, только после вашего подтверждения\n"
+            f"Заморозка: {pause}\nПовторы списания: до {draft['retry']['max_attempts']}, "
+            f"не позже {draft['retry']['max_delay_days']} дн.\n\nПравила:\n{draft['rules']}")
+
+
+def save(draft: Dict[str, Any], directory: Path) -> Path:
+    existing = list(directory.glob("c-*.yaml"))
+    if len(existing) >= MAX_GENERATED:
+        raise OnboardingError("достигнут лимит демо-клиентов на стенде")
+    path = directory / f"{draft['id']}.yaml"
+    path.write_text("# Профиль собран агентом из описания владельца (/connect) и подтверждён им.\n" +
+                    yaml.safe_dump(draft, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return path
+
+
+__all__ = ["OnboardingError", "draft_profile", "preview", "save", "validate_draft", "Profile"]

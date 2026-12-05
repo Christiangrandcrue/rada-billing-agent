@@ -16,8 +16,8 @@ from typing import Any, Dict, List, Optional
 from .billing import Billing, human_date
 from .llm import Llm
 from .profiles import REASON_HUMAN, Profile, ProfileRegistry, fmt_rub
+from .metrics import metrics
 from .store import Store, iso, now, parse
-from .yookassa import Gateway
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Zа-яА-Я]{2,}$")
 
@@ -67,10 +67,9 @@ OWNER_TOOLS = [
 
 
 class Agent:
-    def __init__(self, store: Store, gateway: Gateway, billing: Billing, profiles: ProfileRegistry, llm: Llm,
+    def __init__(self, store: Store, billing: Billing, profiles: ProfileRegistry, llm: Llm,
                  demo_mode: bool = True):
         self.store = store
-        self.gw = gateway
         self.billing = billing
         self.profiles = profiles
         self.llm = llm
@@ -196,7 +195,7 @@ class Agent:
             if not paid:
                 return {"error": "не нашла оплаченный платёж"}
             plan = profile.plan(s["plan_code"])
-            already = await self.gw.refunded_total(paid["id"])
+            already = await self.billing.gw(profile).refunded_total(paid["id"])
             available = Decimal(paid["amount"]) - already
             if profile.refund_mode == "prorate":
                 left = max(0, ((parse(s["period_end"]) or now()) - now()).days)
@@ -272,7 +271,7 @@ class Agent:
 
         async def find_payments(a: Dict[str, Any]) -> Dict[str, Any]:
             days = int(a.get("days") or 7)
-            items = await self.gw.list_payments(status=a.get("status"),
+            items = await self.billing.gw(profile).list_payments(status=a.get("status"),
                                                 created_at_gte=iso(now() - timedelta(days=days)), limit=100)
             lo, hi = a.get("min_amount"), a.get("max_amount")
             names = names_by_payment()
@@ -307,7 +306,7 @@ class Agent:
             return {"approvals": [{"id": r["id"], **json.loads(r["payload"])} for r in store.pending_approvals()]}
 
         async def failure_reason(a: Dict[str, Any]) -> Dict[str, Any]:
-            info = await self.gw.cancellation(str(a.get("payment_id")))
+            info = await self.billing.gw(profile).cancellation(str(a.get("payment_id")))
             if not info:
                 return {"reason": None, "hint": "платёж не отменён или причина недоступна"}
             return {"reason": info["reason"], "human": REASON_HUMAN.get(info["reason"], info["reason"]),
@@ -335,7 +334,7 @@ class Agent:
                                                       "напишите, я передам.", None)
             return f"Возврат №{approval_id} отклонён, клиенту сообщила."
         try:
-            refund = await self.gw.refund(profile, plan, customer["email"], data["payment_id"], amount,
+            refund = await self.billing.gw(profile).refund(profile, plan, customer["email"], data["payment_id"], amount,
                                           f"Возврат по заявке №{approval_id}: {data.get('reason', '')}")
         except Exception as e:  # ЮKassa отказала — владелец должен это увидеть, а не гадать
             self.store.set_approval_status(approval_id, "failed")
@@ -349,39 +348,3 @@ class Agent:
                                                   "чек возврата — на почту. Подписка закрыта.", None)
         return f"Готово: вернула {fmt_rub(amount)} (возврат {refund['id']}), чек возврата отправлен."
 
-
-def metrics(store: Store, profile_id: Optional[str], days: int = 30) -> Dict[str, Any]:
-    since = iso(now() - timedelta(days=days))
-    cond, args = ("ts>=?", [since]) if profile_id is None else ("ts>=? AND profile_id=?", [since, profile_id])
-
-    def total(kind: str) -> Decimal:
-        r = store.one(f"SELECT COALESCE(SUM(CAST(amount AS REAL)),0) v FROM events WHERE {cond} AND kind=?", *args, kind)
-        return Decimal(str(round(r["v"], 2)))
-
-    def count(kind: str) -> int:
-        return int(store.one(f"SELECT COUNT(*) n FROM events WHERE {cond} AND kind=?", *args, kind)["n"])
-
-    failed_subs = store.one(f"SELECT COUNT(DISTINCT chat_id) n FROM events WHERE {cond} AND kind='tactic'", *args)["n"]
-    at_risk = store.one(f"SELECT COALESCE(SUM(CAST(amount AS REAL)),0) v FROM (SELECT chat_id, MAX(amount) amount "
-                        f"FROM events WHERE {cond} AND kind='tactic' GROUP BY chat_id)", *args)["v"]
-    rescued = total("rescued")
-    mins = store.one(f"SELECT AVG(CAST(json_extract(data,'$.minutes') AS REAL)) m FROM events WHERE {cond} "
-                     f"AND kind='rescued'", *args)["m"]
-    receipts_ok, receipts_bad = count("receipt_ok"), count("receipt_failed")
-    llm = store.one("SELECT COUNT(*) n, COALESCE(SUM(tokens_in),0) ti, COALESCE(SUM(tokens_out),0) to_, "
-                    "COALESCE(AVG(ms),0) ms FROM llm_usage WHERE ts>=?", since)
-    return {
-        "days": days,
-        "subscribed": count("subscribed"), "subscribed_rub": float(total("subscribed")),
-        "renewed": count("renewed"), "renewed_rub": float(total("renewed")),
-        "failed_renewals": int(failed_subs), "at_risk_rub": round(float(at_risk), 2),
-        "rescued": count("rescued"), "rescued_rub": float(rescued),
-        "rescue_rate": round(float(rescued) / at_risk * 100) if at_risk else None,
-        "avg_rescue_minutes": round(mins) if mins else None,
-        "card_warnings": count("card_warning"), "agreements": count("agreement"),
-        "refunds": count("refunded"), "refunds_rub": float(total("refunded")),
-        "refund_requests": count("refund_requested"),
-        "receipts_ok": receipts_ok, "receipts_failed": receipts_bad,
-        "llm_calls": int(llm["n"]), "llm_tokens_in": int(llm["ti"]), "llm_tokens_out": int(llm["to_"]),
-        "llm_avg_ms": int(llm["ms"]),
-    }
