@@ -91,8 +91,10 @@ class Llm:
                 if isinstance(result, dict) and result.get("_buttons"):
                     buttons.extend(result.pop("_buttons"))
                 ok = not (isinstance(result, dict) and "error" in result)
-                log.info("инструмент %s(%s) → %s", name, ",".join(f"{k}" for k in args), "ok" if ok else result.get("error"))
-                actions.append({"tool": name, "args": args, "ok": ok})
+                done = isinstance(result, dict) and result.get("ok") is True  # действие реально выполнено
+                log.info("инструмент %s(%s) → %s", name, ",".join(f"{k}" for k in args),
+                         "выполнено" if done else ("ok" if ok else result.get("error")))
+                actions.append({"tool": name, "args": args, "ok": ok, "done": done})
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": json.dumps(result, ensure_ascii=False, default=str)[:6000]})
         return {"text": "Мне нужно чуть больше времени, чтобы разобраться. Напишите, пожалуйста, ещё раз.",

@@ -56,7 +56,9 @@ def test_onboarding_clamps_and_generates_ids():
 def test_unbacked_claims_detected():
     from rada.agent import unbacked_claims
     assert unbacked_claims("Оформила заявку на возврат, владелец решит.", []) == ["request_refund"]
-    assert unbacked_claims("Оформила заявку на возврат.", [{"tool": "request_refund", "ok": True}]) == []
+    assert unbacked_claims("Оформила заявку на возврат.", [{"tool": "request_refund", "ok": True, "done": True}]) == []
+    assert unbacked_claims("Я не оформила заявку.", []) == []
+    assert unbacked_claims("Заявка уже передана владельцу.", [], {"request_refund"}) == []
     assert unbacked_claims("Могу оформить заявку, если хотите.", []) == []
     assert unbacked_claims("Повторное списание запланировано на 8 декабря.", []) == ["schedule_retry"]
 

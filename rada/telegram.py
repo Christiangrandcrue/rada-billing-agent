@@ -78,7 +78,7 @@ class Telegram:
         ])
 
 
-WEB_CHAT_BASE = -10 ** 12  # id веб-сессий: отрицательные и большие, с Telegram не пересекаются
+WEB_CHAT_BASE = -(2 ** 53)  # id веб-сессий: далеко за пределами id Telegram (включая супергруппы -100…)
 
 
 def is_web_chat(chat_id: int) -> bool:
@@ -90,7 +90,8 @@ class WebOutbox:
 
     def __init__(self, keep: int = 60):
         self._keep = keep
-        self._seq = 0
+        import time
+        self._seq = time.time_ns() // 1000  # растёт и после перезапуска — открытые вкладки не теряют ответы
         self._boxes: Dict[int, List[Dict[str, Any]]] = {}
 
     def push(self, chat_id: int, text: str, buttons: Optional[Sequence[Sequence[Dict[str, str]]]] = None) -> None:

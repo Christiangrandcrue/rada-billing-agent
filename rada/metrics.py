@@ -41,7 +41,7 @@ def metrics(store: Store, profile_id: Optional[str], days: int = 30) -> Dict[str
         "refunds": count("refunded"), "refunds_rub": float(total("refunded")),
         "refund_requests": count("refund_requested"),
         "receipts_ok": receipts_ok, "receipts_failed": receipts_bad,
-        "retained": count("retained"), "retained_rub": float(total("retained")),
+        "retained": max(0, count("retained") - count("retention_lost")), "retained_rub": float(total("retained")),
         "retention_offered": count("retention_offered"),
         "invoices": count("invoice_issued"), "self_checks": count("self_check"),
         "llm_calls": int(llm["n"]), "llm_tokens_in": int(llm["ti"]), "llm_tokens_out": int(llm["to_"]),

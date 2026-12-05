@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from collections import defaultdict
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -111,6 +112,7 @@ class Billing:
     async def new_link(self, sub_id: int) -> Dict[str, Any]:
         """Ссылка на оплату другой картой. Для активной подписки — оплата следующего периода заранее."""
         sub, profile, plan, customer = self._sub_context(sub_id)
+        plan = profile.plans.get(sub["pending_plan"] or "") or plan
         async with self.lock(sub_id):
             reuse = self.store.open_link(sub_id, plan.code, LINK_REUSE_MINUTES)
             if reuse:
@@ -122,18 +124,32 @@ class Billing:
         return {"payment_id": pay["id"], "url": pay.get("confirmation_url"), "amount": fmt_rub(plan.price)}
 
     async def issue_invoice(self, sub_id: int, plan: Plan, period_key: Optional[str] = None) -> Dict[str, Any]:
-        """Счёт для юрлица через MCP create_invoice: корзина, чек на организацию, срок оплаты 3 дня."""
+        """Счёт для юрлица через MCP create_invoice: корзина, чек на организацию, срок оплаты 3 дня.
+
+        Запись-намерение делается ДО вызова ЮKassa: повторный тик или потерянный ответ не создаст второй счёт."""
         sub, profile, _, customer = self._sub_context(sub_id)
         async with self.lock(sub_id):
             open_inv = self.store.open_invoice_for(sub_id)
-            if open_inv and open_inv["plan_code"] == plan.code:
+            if open_inv and open_inv["plan_code"] == plan.code and open_inv["url"]:
                 return {"invoice_id": open_inv["id"], "url": open_inv["url"], "amount": fmt_rub(plan.price)}
+            if self.store.open_link(sub_id, plan.code, LINK_REUSE_MINUTES) or \
+                    self.store.open_link(sub_id, sub["plan_code"], LINK_REUSE_MINUTES):
+                return {"error": "уже есть неоплаченная ссылка на оплату картой — сначала завершите её или подождите 30 минут"}
             expires = now() + timedelta(days=3)
+            temp_id = f"intent-inv:{sub_id}:{period_key or iso(now())}"
+            try:
+                self.store.add_invoice(temp_id, sub_id, plan.code, plan.price, "creating", None, iso(expires), period_key)
+            except sqlite3.IntegrityError:
+                return {"error": "счёт на этот период уже выставлялся"}
             receipt = profile.build_receipt(customer["email"], plan)
             receipt["customer"].update({k: v for k, v in (("full_name", sub["company"]), ("inn", sub["inn"])) if v})
-            inv = await self.gw(profile).create_invoice(profile, plan, receipt, expires)
-            self.store.add_invoice(inv["id"], sub_id, plan.code, plan.price, inv.get("status", "pending"),
-                                   inv.get("url"), iso(expires), period_key)
+            try:
+                inv = await self.gw(profile).create_invoice(profile, plan, receipt, expires)
+            except Exception:
+                self.store.update_invoice(temp_id, status="failed")
+                raise
+            self.store.db.execute("UPDATE invoices SET id=?, status=?, url=?, updated_at=? WHERE id=?",
+                                  (inv["id"], inv.get("status", "pending"), inv.get("url"), iso(now()), temp_id))
         self.store.event(profile.id, "invoice_issued", sub["chat_id"], plan.price, company=sub["company"])
         return {"invoice_id": inv["id"], "url": inv.get("url"), "amount": fmt_rub(plan.price)}
 
@@ -154,13 +170,22 @@ class Billing:
         sub, profile, _, customer = self._sub_context(inv["subscription_id"])
         plan = profile.plans.get(inv["plan_code"]) or profile.plan(sub["plan_code"])
         pay = data.get("payment_details") or data.get("payment") or {}
-        pay_id = pay.get("id") or data.get("payment_id") or inv["id"]
+        pay_id = pay.get("id") or data.get("payment_id")
         first = sub["status"] == "pending"
+        if sub["status"] == "active" and sub["billing_mode"] != "invoice":
+            amount = Decimal(inv["amount"])
+            self.store.event(profile.id, "double_payment", sub["chat_id"], amount, invoice=inv["id"])
+            await self.tell_owners(profile, f"⚠️ Клиент оплатил и картой, и счётом {inv['id']} на {fmt_rub(amount)}. "
+                                            "Предлагаю вернуть один из платежей.")
+            return
         start = max(parse(sub["period_end"]) or now(), now()) if sub["status"] == "active" else now()
         period_end = start + timedelta(days=plan.period_days)
-        self.store.update_subscription(sub["id"], status="active", period_end=iso(period_end), plan_code=plan.code,
-                                       pending_plan=None, billing_mode="invoice", autorenew=1)
-        if not self.store.payment(pay_id):
+        upd: Dict[str, Any] = dict(status="active", period_end=iso(period_end), plan_code=plan.code,
+                                   billing_mode="invoice", autorenew=1)
+        if sub["pending_plan"] == plan.code:
+            upd["pending_plan"] = None
+        self.store.update_subscription(sub["id"], **upd)
+        if pay_id and not self.store.payment(pay_id):
             self.store.add_payment(pay_id, sub["id"], "invoice", plan.price, "succeeded", plan_code=plan.code)
         amount = Decimal(inv["amount"])
         self.store.event(profile.id, "subscribed" if first else "renewed", sub["chat_id"], amount,
@@ -170,13 +195,21 @@ class Billing:
         await self.tell_owners(profile, f"Оплачен счёт {sub['company'] or customer['name']}: {fmt_rub(amount)}.")
 
     async def _invoice_renewal(self, sub_id: int) -> None:
-        """Юрлицо: за 3 дня до конца периода — новый счёт, без участия менеджера."""
+        """Юрлицо: за 3 дня до конца периода — новый счёт, без участия менеджера (не больше 2 счетов на период,
+        не чаще раза в сутки)."""
         sub, profile, plan, customer = self._sub_context(sub_id)
         if self.store.open_invoice_for(sub_id):
             return
-        plan = profile.plans.get(sub["pending_plan"] or "") or plan
         last = self.store.last_paid(sub_id)
-        res = await self.issue_invoice(sub_id, plan, period_key=f"renew#{last['id'] if last else sub['period_end']}")
+        cycle = f"renew#{last['id'] if last else sub['period_end']}"
+        tries = self.store.all("SELECT * FROM invoices WHERE subscription_id=? AND period_key LIKE ? ORDER BY created_at",
+                               sub_id, cycle + "#%")
+        if len(tries) >= 2 or (tries and (now() - (parse(tries[-1]["created_at"]) or now())) < timedelta(days=1)):
+            return
+        plan = profile.plans.get(sub["pending_plan"] or "") or plan
+        res = await self.issue_invoice(sub_id, plan, period_key=f"{cycle}#{len(tries)}")
+        if "error" in res:
+            return
         await self._safe_notify(sub["chat_id"], f"Подготовила счёт на продление «{plan.title}» — {res['amount']}. "
                                                 f"Оплатить до {human_date(parse(sub['period_end']))}:",
                                 [[{"text": f"🧾 Счёт на {res['amount']}", "url": res["url"]}]])
@@ -240,8 +273,8 @@ class Billing:
         plan = profile.plans.get(pay["plan_code"] or sub["plan_code"]) or profile.plan(sub["plan_code"])
         amount = Decimal(pay["amount"])
 
-        # Опоздавший исход: подписку уже продлили другим платежом в этом же периоде — это двойная оплата.
-        if sub["status"] == "active" and pay["kind"] == "retry":
+        # Опоздавший исход: подписку уже продлили/активировали другим платежом — это двойная оплата.
+        if sub["status"] == "active" and pay["kind"] in ("retry", "initial"):
             self.store.event(profile.id, "double_payment", sub["chat_id"], amount, payment=pay["id"])
             await self.tell_owners(profile, f"⚠️ {customer['name'] or sub['chat_id']} оплатил дважды за один период: "
                                             f"платёж {pay['id']} на {fmt_rub(amount)}. Предлагаю вернуть его.")
@@ -256,7 +289,9 @@ class Billing:
         first_time = sub["status"] == "pending"
         fields: Dict[str, Any] = dict(status="active", period_end=iso(period_end), payment_method_id=method,
                                       plan_code=plan.code, attempts=0, next_retry_at=None, last_reason=None,
-                                      failed_at=None, agreed_at=None, paused_days=0, pending_plan=None)
+                                      failed_at=None, agreed_at=None, paused_days=0)
+        if sub["pending_plan"] == plan.code:
+            fields["pending_plan"] = None
         if not method and sub["billing_mode"] != "invoice":
             fields["autorenew"] = 0  # карта не сохранилась — автопродлевать нечем
         try:

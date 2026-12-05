@@ -85,7 +85,7 @@ SESSION_RE = re.compile(r"^[a-f0-9]{16,64}$")
 
 def web_chat_id(session: str) -> int:
     from .telegram import WEB_CHAT_BASE
-    return WEB_CHAT_BASE - int(hashlib.sha256(session.encode()).hexdigest()[:12], 16) % 10 ** 11
+    return WEB_CHAT_BASE - int(hashlib.sha256(session.encode()).hexdigest()[:15], 16)  # 60 бит
 
 
 def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[str], bot=None,
@@ -93,8 +93,24 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
     app = web.Application(client_max_size=16 * 1024)
     hits: Dict[str, deque] = defaultdict(deque)
 
-    def limited(req: web.Request, per_minute: int = 30) -> bool:
-        ip = req.headers.get("X-Real-IP") or (req.remote or "")
+    connects: Dict[str, deque] = defaultdict(deque)
+    tasks: set = set()
+    OWNER_ONLY = ("/owner", "/admin", "/client", "/reload", "/audit", "/risk", "/digest")
+
+    def client_ip(req: web.Request) -> str:
+        # X-Real-IP верим только от своего nginx; иначе любой подставит заголовок и обойдёт лимиты
+        if req.remote in ("127.0.0.1", "::1") and req.headers.get("X-Real-IP"):
+            return req.headers["X-Real-IP"]
+        return req.remote or ""
+
+    def spawn(coro) -> None:
+        import asyncio
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    def limited(req: web.Request, per_minute: int = 30, bucket: str = "chat") -> bool:
+        ip = client_ip(req) + "|" + bucket
         q, t = hits[ip], time.monotonic()
         q.append(t)
         while q and t - q[0] > 60:
@@ -124,24 +140,39 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
             raise web.HTTPBadRequest(text="empty")
         if text == "/start" and profile in profiles.profiles:
             text = f"/start {profile}"
+        cmd = text.split()[0].lower() if text.startswith("/") else ""
+        if cmd in OWNER_ONLY:
+            outbox.push(chat_id, "Команды владельца доступны только в Telegram.")
+            return web.json_response({"ok": True})
+        if cmd == "/connect":
+            q, t = connects[client_ip(req)], time.monotonic()
+            while q and t - q[0] > 86400:
+                q.popleft()
+            if len(q) >= 2:
+                outbox.push(chat_id, "С этого адреса уже подключено два демо-сервиса за сутки.")
+                return web.json_response({"ok": True})
+            q.append(t)
         chat = {"id": chat_id, "type": "private"}
         upd = {"message": {"chat": chat, "from": {"first_name": "Гость сайта"}, "text": text}}
-        import asyncio
-        asyncio.create_task(bot._handle(upd))
+        spawn(bot._handle(upd))
         return web.json_response({"ok": True})
 
     async def api_action(req: web.Request) -> web.Response:
         data, chat_id = await chat_payload(req)
         action = str(data.get("data", ""))[:64]
         chat = {"id": chat_id, "type": "private"}
+        if action.startswith("ap:"):
+            outbox.push(chat_id, "Решения по возвратам принимаются в Telegram владельца.")
+            return web.json_response({"ok": True})
         upd = {"callback_query": {"id": "web", "data": action, "message": {"chat": chat}}}
-        import asyncio
-        asyncio.create_task(bot._handle(upd))
+        spawn(bot._handle(upd))
         return web.json_response({"ok": True})
 
     async def api_inbox(req: web.Request) -> web.Response:
         if outbox is None:
             raise web.HTTPNotFound()
+        if limited(req, per_minute=120, bucket="inbox"):
+            raise web.HTTPTooManyRequests(text="слишком часто")
         session = req.query.get("session", "")
         if not SESSION_RE.match(session):
             raise web.HTTPBadRequest(text="bad session")
@@ -152,7 +183,12 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
     async def index(_: web.Request) -> web.Response:
         return web.Response(text=page, content_type="text/html")
 
+    import os
+    public = os.environ.get("PUBLIC_DASHBOARD", "0") == "1"
+
     async def api_metrics(req: web.Request) -> web.Response:
+        if not public:
+            raise web.HTTPNotFound(text="страница цифр выключена (PUBLIC_DASHBOARD=0)")
         pid = req.query.get("profile") or None
         if pid and pid not in profiles.profiles:
             pid = None

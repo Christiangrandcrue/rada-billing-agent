@@ -128,3 +128,57 @@ async def test_web_chat_goes_through_bot(tmp_path, monkeypatch, aiohttp_client=N
         assert seen[0]["message"]["chat"]["id"] == web_chat_id(sess) < -10 ** 12
         bad = await client.post("/api/chat", json={"session": "../../etc", "text": "x"})
         assert bad.status == 400
+
+
+@pytest.mark.asyncio
+async def test_invoice_renewal_not_repeated_every_tick(tmp_path, monkeypatch):
+    store, profiles, gw, billing, agent = make(tmp_path, monkeypatch)
+    h = agent._customer_handlers(CHAT, profiles.get("assorta"))
+    await h["issue_invoice"]({"plan_code": "start", "company_name": "ООО Ромашка", "inn": "7707083893"})
+    gw.invoices["in-1"]["status"] = "succeeded"
+    await billing.tick()
+    sub = store.current_subscription(CHAT, "assorta")
+    store.update_subscription(sub["id"], period_end=iso(now() + timedelta(days=2)))
+    await billing.tick()               # выставлен счёт на продление
+    gw.invoices["in-2"]["status"] = "canceled"  # не оплатили, истёк
+    for _ in range(5):
+        await billing.tick()
+    assert gw.calls.count("create_invoice") == 2  # не чаще раза в сутки, а не на каждом тике
+
+
+@pytest.mark.asyncio
+async def test_retention_step_cannot_be_skipped(tmp_path, monkeypatch):
+    store, profiles, gw, billing, agent = make(tmp_path, monkeypatch)
+    await subscribe(store, profiles, gw, billing, "start")
+    h = agent._customer_handlers(CHAT, profiles.get("assorta"))
+    res = await h["cancel_autorenew"]({"confirmed": True})
+    assert "offer" in res  # даже с confirmed=true сначала предложение остаться
+    assert (await h["cancel_autorenew"]({"confirmed": True}))["ok"]
+    assert store.current_subscription(CHAT, "assorta")["pending_plan"] is None
+
+
+@pytest.mark.asyncio
+async def test_new_link_uses_next_period_plan(tmp_path, monkeypatch):
+    store, profiles, gw, billing, agent = make(tmp_path, monkeypatch)
+    sub = await subscribe(store, profiles, gw, billing, "start")
+    h = agent._customer_handlers(CHAT, profiles.get("assorta"))
+    await h["cancel_autorenew"]({})
+    await h["change_plan"]({"plan_code": "ads"})
+    link = await billing.new_link(sub["id"])
+    assert link["amount"].startswith("3 990")
+
+
+@pytest.mark.asyncio
+async def test_pagination_stops_on_repeated_cursor():
+    from rada.yookassa import CancellationReader, Gateway
+
+    class LoopMcp:
+        calls = 0
+
+        async def call(self, name, args):
+            LoopMcp.calls += 1
+            return {"items": [{"id": "x", "status": "succeeded", "amount": {"value": "1.00"}}], "next_cursor": "same"}
+
+    gw = Gateway(LoopMcp(), CancellationReader("", "", None))
+    items = await gw.list_all_payments(max_items=500)
+    assert len(items) == 1 and LoopMcp.calls <= 2

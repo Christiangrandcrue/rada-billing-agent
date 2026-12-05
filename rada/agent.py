@@ -37,10 +37,21 @@ CLAIMS = [
 ]
 
 
-def unbacked_claims(text: str, actions: List[Dict[str, Any]]) -> List[str]:
-    """Агент не должен сообщать о действии, которого не делал: ищем такие заявления."""
-    done = {a["tool"] for a in actions if a.get("ok")}
-    return [tool for rx, tool in CLAIMS if rx.search(text or "") and tool not in done]
+def unbacked_claims(text: str, actions: List[Dict[str, Any]], backed: Optional[set] = None) -> List[str]:
+    """Агент не должен сообщать о действии, которого не было. Заявление подкреплено, если инструмент
+    реально выполнил действие в этом ответе (done) или состояние уже такое (backed)."""
+    done = {a["tool"] for a in actions if a.get("done")} | set(backed or ())
+    out = []
+    for rx, tool in CLAIMS:
+        if tool in done:
+            continue
+        for m in rx.finditer(text or ""):
+            before = (text or "")[max(0, m.start() - 4):m.start()].lower()
+            if "не " in before or before.endswith("не"):
+                continue  # «не оформила», «не отключено» — это не заявление о действии
+            out.append(tool)
+            break
+    return out
 
 
 def resolve_plan(profile: Profile, value: str):
@@ -152,6 +163,22 @@ class Agent:
   система добавит кнопкой — не вставляй URL в текст.
 Сегодня {self._today()} (МСК)."""
 
+    def backed_state(self, chat_id: int, profile: Profile) -> set:
+        """Какие заявления правдивы по текущему состоянию (заявка уже есть, повтор назначен и т.д.)."""
+        s = self.store.current_subscription(chat_id, profile.id)
+        out = set()
+        if not s:
+            return out
+        if self.store.open_refund_request(s["id"]):
+            out.add("request_refund")
+        if s["next_retry_at"]:
+            out.add("schedule_retry")
+        if int(s["paused_days"] or 0) > 0:
+            out.add("pause_subscription")
+        if not s["autorenew"]:
+            out.add("cancel_autorenew")
+        return out
+
     def customer_state(self, chat_id: int, profile: Profile) -> str:
         c = self.store.customer(chat_id)
         s = self.store.current_subscription(chat_id, profile.id)
@@ -187,19 +214,23 @@ class Agent:
         history = self.store.recall(chat_id)
         system = self.customer_prompt(profile) + "\n" + self.customer_state(chat_id, profile)
         result = await self.llm.run(system, history, text, CUSTOMER_TOOLS, h, "customer")
-        missing = unbacked_claims(result["text"], result["actions"])
+        missing = unbacked_claims(result["text"], result["actions"], self.backed_state(chat_id, profile))
         if missing:
-            # самопроверка: заявил о действии без вызова инструмента — второй проход с требованием сделать его
+            # самопроверка: заявил о действии, которого нет, — второй проход только с нужными инструментами
             log.warning("агент заявил о действии без инструмента (%s) — перепроверяю", ", ".join(missing))
-            nudge = (system + f"\n\nПРОВЕРКА: в прошлом черновике ты сообщил о действии ({', '.join(missing)}), "
-                     "но не вызвал инструмент. Если действие нужно — вызови инструмент сейчас; если нет — "
-                     "не утверждай, что оно выполнено.")
-            retry = await self.llm.run(nudge, history, text, CUSTOMER_TOOLS, h, "customer_selfcheck")
+            done_now = [a["tool"] for a in result["actions"] if a.get("done")]
+            nudge = (system + f"\n\nПРОВЕРКА: в черновике ты сообщил о действии ({', '.join(missing)}), но оно не "
+                     f"выполнено. Уже выполнено в этом ответе: {', '.join(done_now) or 'ничего'} — не повторяй это. "
+                     "Если действие действительно нужно клиенту — вызови инструмент; если нет — ответь, "
+                     "не утверждая, что оно выполнено.")
+            tools2 = [t for t in CUSTOMER_TOOLS if t["function"]["name"] in set(missing) | {"get_status"}]
+            retry = await self.llm.run(nudge, history, text, tools2, h, "customer_selfcheck", max_steps=3)
             retry["actions"] = result["actions"] + retry["actions"]
             retry["buttons"] = result["buttons"] + retry["buttons"]
             result = retry
             self.store.event(profile.id, "self_check", chat_id, tools=missing,
-                             fixed=not unbacked_claims(result["text"], result["actions"]))
+                             fixed=not unbacked_claims(result["text"], result["actions"],
+                                                       self.backed_state(chat_id, profile)))
         result["text"] = plain(result["text"])
         self.store.remember(chat_id, "user", text)
         self.store.remember(chat_id, "assistant", result["text"])
@@ -333,7 +364,8 @@ class Agent:
             plan = profile.plans.get(s["plan_code"])
             offered = parse(s["retention_offered_at"])
             recently = offered is not None and now() - offered < timedelta(days=1)
-            if not a.get("confirmed") and not recently and plan is not None:
+            # шаг удержания обязателен: confirmed=true без сделанного предложения не пропускает его
+            if not recently and plan is not None:
                 cheaper = sorted((p for p in profile.plans.values() if p.price < plan.price), key=lambda p: p.price)
                 pause_left = profile.pause_max_days - int(s["paused_days"] or 0) if profile.allow_pause else 0
                 if cheaper or pause_left > 0:
@@ -350,13 +382,16 @@ class Agent:
                         offer["pause_days_max"] = pause_left
                     return {"offer": offer, "next": "перед отменой предложи клиенту это (тариф дешевле и/или "
                                                     "заморозку); если откажется — вызови cancel_autorenew с confirmed=true"}
-            store.update_subscription(s["id"], autorenew=0, next_retry_at=None)
+            store.update_subscription(s["id"], autorenew=0, next_retry_at=None, pending_plan=None)
             store.event(profile.id, "autorenew_off", chat_id)
+            if store.one("SELECT 1 FROM events WHERE kind='retained' AND chat_id=? AND profile_id=? AND ts>=?",
+                         chat_id, profile.id, s["updated_at"] or iso(now() - timedelta(days=31))):
+                store.event(profile.id, "retention_lost", chat_id)
             return {"ok": True, "works_until": human_date(parse(s["period_end"]))}
 
         def mark_retained(s, amount: Decimal, how: str) -> None:
             offered = parse(s["retention_offered_at"])
-            if offered is not None and now() - offered < timedelta(days=1):
+            if offered is not None and now() - offered < timedelta(days=1) and s["autorenew"]:
                 store.event(profile.id, "retained", chat_id, amount, how=how)
                 store.update_subscription(s["id"], retention_offered_at=None)
 
@@ -369,11 +404,14 @@ class Agent:
                 return {"error": "нет такого тарифа", "next": "используй код тарифа из списка"}
             if new.code == s["plan_code"]:
                 return {"error": "это текущий тариф"}
-            store.update_subscription(s["id"], pending_plan=new.code, autorenew=1)
+            store.update_subscription(s["id"], pending_plan=new.code)
             store.event(profile.id, "plan_changed", chat_id, new.price, to=new.code, frm=s["plan_code"])
             mark_retained(s, new.price, "дешевле тариф")
+            note = "списание по новому тарифу — со следующего продления"
+            if not s["autorenew"]:
+                note += "; автопродление сейчас выключено — без согласия клиента списаний не будет"
             return {"ok": True, "new_plan": new.title, "price": fmt_rub(new.price),
-                    "from": human_date(parse(s["period_end"])), "note": "списание по новому тарифу — со следующего продления"}
+                    "from": human_date(parse(s["period_end"])), "note": note}
 
         async def issue_invoice(a: Dict[str, Any]) -> Dict[str, Any]:
             customer = store.customer(chat_id)
@@ -394,6 +432,8 @@ class Agent:
             sub_id = s["id"] if s else store.create_subscription(chat_id, profile.id, plan.code)
             store.update_subscription(sub_id, company=company, inn=inn, plan_code=plan.code)
             res = await billing.issue_invoice(sub_id, plan)
+            if "error" in res:
+                return {"error": res["error"], "next": "объясни клиенту и предложи подождать или оплатить по ссылке"}
             return {"ok": True, "amount": res["amount"], "valid_days": 3,
                     "_buttons": [{"text": f"🧾 Счёт на {res['amount']}", "url": res["url"]}],
                     "note": "ссылка на счёт уже прикреплена кнопкой; чек придёт на почту организации"}

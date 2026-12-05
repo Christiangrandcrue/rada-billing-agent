@@ -113,14 +113,20 @@ class Gateway:
         args = {k: v for k, v in filters.items() if v not in (None, "")}
         args["limit"] = 100
         out: List[Dict[str, Any]] = []
-        while len(out) < max_items:
+        seen_ids, seen_cursors = set(), set()
+        for _ in range(max_items // 100 + 1):
             data = await self.mcp.call("get_payments", args)
             if not isinstance(data, dict):
                 break
-            out.extend(data.get("items", []))
-            cursor = data.get("next_cursor")
-            if not cursor:
+            page = [p for p in data.get("items", []) if p.get("id") not in seen_ids]
+            if not page:
                 break
+            seen_ids.update(p.get("id") for p in page)
+            out.extend(page)
+            cursor = data.get("next_cursor")
+            if not cursor or cursor in seen_cursors or len(out) >= max_items:
+                break
+            seen_cursors.add(cursor)
             args["cursor"] = cursor
         return out[:max_items]
 

@@ -182,18 +182,23 @@ class Bot:
                 return
             await self.tg.typing(chat_id)
             h = self.agent._owner_handlers(profile)
-            if cmd == "/audit":
-                res = await h["loss_audit"]({"days": int(arg) if arg.isdigit() else 30})
-                await self.tg.send(chat_id, res.get("report") or res.get("error", "Аудит недоступен"))
-            else:
-                r = await h["revenue_at_risk"]({"days": int(arg) if arg.isdigit() else 7})
-                if not r["count"]:
-                    await self.tg.send(chat_id, f"На ближайшие {r['days']} дн. продлений под риском нет ✅")
+            try:
+                if cmd == "/audit":
+                    res = await h["loss_audit"]({"days": int(arg) if arg.isdigit() else 30})
+                    await self.tg.send(chat_id, res.get("report") or res.get("error", "Аудит недоступен"))
                 else:
-                    lines = [f"Под риском {r['count']} продл. на {fmt_rub(Decimal(str(r['rub'])))} за {r['days']} дн.:"]
-                    lines += [f"• {i['renew']} · {i['plan']} · {', '.join(i['risks'])}"
-                              + (" — уже работаю" if i["handled"] else "") for i in r["items"][:10]]
-                    await self.tg.send(chat_id, "\n".join(lines))
+                    r = await h["revenue_at_risk"]({"days": int(arg) if arg.isdigit() else 7})
+                    if not r["count"]:
+                        await self.tg.send(chat_id, f"На ближайшие {r['days']} дн. продлений под риском нет ✅")
+                    else:
+                        lines = [f"Под риском {r['count']} продл. на {fmt_rub(Decimal(str(r['rub'])))} за {r['days']} дн.:"]
+                        lines += [f"• {i['renew']} · {i['plan']} · {', '.join(i['risks'])}"
+                                  + (" — уже работаю" if i["handled"] else "") for i in r["items"][:10]]
+                        await self.tg.send(chat_id, "\n".join(lines))
+            except Exception as e:  # владелец должен получить ответ, а не тишину
+                log.exception("отчёт %s", cmd)
+                await self.tg.send(chat_id, f"Не получилось собрать отчёт: ЮKassa не ответила ({type(e).__name__}). "
+                                            "Попробуйте через минуту.")
         elif cmd == "/connect":
             if not self._may_connect(chat_id):
                 await self.tg.send(chat_id, "Подключение новых сервисов доступно владельцу установки "
