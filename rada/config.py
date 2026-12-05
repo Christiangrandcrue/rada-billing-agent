@@ -27,6 +27,8 @@ def _ids(raw: str) -> Tuple[int, ...]:
 class Settings:
     mcp_url: str
     mcp_token: str
+    shop_id: str
+    api_secret: str
     llm_base_url: str
     llm_api_key: str
     llm_model: str
@@ -49,6 +51,9 @@ class Settings:
         return Settings(
             mcp_url=os.environ.get("MCP_URL", "https://mcp.yookassa.ru/hackathon"),
             mcp_token=_secret("MCP_TOKEN"),
+            # только для чтения причины отказа (MCP её пока не отдаёт)
+            shop_id=os.environ.get("YOOKASSA_SHOP_ID", ""),
+            api_secret=_secret("YOOKASSA_SECRET"),
             llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.deepseek.com").rstrip("/"),
             llm_api_key=_secret("LLM_API_KEY"),
             llm_model=os.environ.get("LLM_MODEL", "deepseek-chat"),

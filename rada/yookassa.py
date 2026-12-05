@@ -1,0 +1,121 @@
+"""Платёжный шлюз агента.
+
+Все денежные действия (платёж, автоплатёж, возврат) и чтение данных идут через MCP ЮKassa.
+Обычный API используется в одном месте и только на чтение: MCP пока не отдаёт причину
+отказа платежа (cancellation_details), а без неё агент не может выбрать тактику спасения.
+Ключ API — отдельный, токен MCP для API не подходит (и наоборот).
+"""
+from __future__ import annotations
+
+import logging
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+import aiohttp
+
+from .mcp_client import McpClient
+from .profiles import Plan, Profile
+
+log = logging.getLogger("rada.yookassa")
+
+
+class CancellationReader:
+    """Только чтение причины отказа через API ЮKassa (GET /v3/payments/{id})."""
+
+    API = "https://api.yookassa.ru/v3/payments/"
+
+    def __init__(self, shop_id: str, secret: str, session: aiohttp.ClientSession):
+        self._auth = aiohttp.BasicAuth(shop_id, secret) if shop_id and secret else None
+        self._http = session
+
+    @property
+    def enabled(self) -> bool:
+        return self._auth is not None
+
+    async def reason(self, payment_id: str) -> Optional[Dict[str, str]]:
+        if not self._auth:
+            return None
+        try:
+            async with self._http.get(self.API + payment_id, auth=self._auth,
+                                      timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    log.warning("API ЮKassa %s для %s", resp.status, payment_id)
+                    return None
+                data = await resp.json()
+        except (aiohttp.ClientError, TimeoutError) as e:  # причина — бонус, без неё агент тоже работает
+            log.warning("не удалось прочитать причину отказа: %s", e)
+            return None
+        details = data.get("cancellation_details") or {}
+        if not details:
+            return None
+        return {"reason": str(details.get("reason", "")), "party": str(details.get("party", ""))}
+
+
+class Gateway:
+    """Обёртка над инструментами MCP с жёсткими правилами: сумму берём только из профиля."""
+
+    def __init__(self, mcp: McpClient, reader: CancellationReader):
+        self.mcp = mcp
+        self.reader = reader
+
+    @staticmethod
+    def _amount(value: Decimal, currency: str = "RUB") -> Dict[str, str]:
+        return {"value": f"{value:.2f}", "currency": currency}
+
+    async def create_subscription_payment(self, profile: Profile, plan: Plan, email: str) -> Dict[str, Any]:
+        """Первая оплата тарифа: с чеком и обязательным сохранением карты для автопродления."""
+        return await self.mcp.call("create_payment", {
+            "amount": self._amount(plan.price, profile.receipt.currency),
+            "description": f"{profile.name}: «{plan.title}», {plan.period_days} дн."[:128],
+            "save_payment_method": "required",
+            "receipt": profile.build_receipt(email, plan),
+        })
+
+    async def create_link_payment(self, profile: Profile, plan: Plan, email: str) -> Dict[str, Any]:
+        """Новая ссылка (другая карта) — тоже сохраняем карту, чтобы автопродление продолжилось."""
+        return await self.create_subscription_payment(profile, plan, email)
+
+    async def charge_saved_card(self, profile: Profile, plan: Plan, email: str, payment_method_id: str) -> Dict[str, Any]:
+        """Автоплатёж по сохранённой карте. Клиент дал согласие при первой оплате."""
+        return await self.mcp.call("create_payment", {
+            "amount": self._amount(plan.price, profile.receipt.currency),
+            "description": f"{profile.name}: продление «{plan.title}»"[:128],
+            "payment_method_id": payment_method_id,
+            "receipt": profile.build_receipt(email, plan),
+        })
+
+    async def get_payment(self, payment_id: str) -> Dict[str, Any]:
+        return await self.mcp.call("get_payment", {"id": payment_id})
+
+    async def list_payments(self, **filters: Any) -> List[Dict[str, Any]]:
+        args = {k: v for k, v in filters.items() if v not in (None, "")}
+        args.setdefault("limit", 50)
+        data = await self.mcp.call("get_payments", args)
+        return list((data or {}).get("items", [])) if isinstance(data, dict) else []
+
+    async def refunded_total(self, payment_id: str) -> Decimal:
+        data = await self.mcp.call("get_refunds", {"payment_id": payment_id, "limit": 100})
+        items = (data or {}).get("items", []) if isinstance(data, dict) else []
+        return sum((Decimal(r["amount"]["value"]) for r in items if r.get("status") != "canceled"), Decimal("0"))
+
+    async def refund(self, profile: Profile, plan: Plan, email: str, payment_id: str,
+                     amount: Decimal, reason: str) -> Dict[str, Any]:
+        """Возврат с чеком возврата. Вызывается только после подтверждения владельца."""
+        return await self.mcp.call("create_refund", {
+            "payment_id": payment_id,
+            "amount": self._amount(amount, profile.receipt.currency),
+            "description": reason[:250],
+            "receipt": profile.build_receipt(email, plan, amount),
+        })
+
+    async def receipts(self, payment_id: Optional[str] = None, refund_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        args: Dict[str, Any] = {"limit": 10}
+        if payment_id:
+            args["payment_id"] = payment_id
+        if refund_id:
+            args["refund_id"] = refund_id
+        data = await self.mcp.call("get_receipts", args)
+        return list((data or {}).get("items", [])) if isinstance(data, dict) else []
+
+    async def cancellation(self, payment_id: str) -> Optional[Dict[str, str]]:
+        return await self.reader.reason(payment_id)
