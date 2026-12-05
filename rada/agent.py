@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
@@ -19,7 +20,26 @@ from .profiles import REASON_HUMAN, Profile, ProfileRegistry, fmt_rub
 from .metrics import metrics
 from .store import Store, iso, now, parse
 
+log = logging.getLogger("rada.agent")
+
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Zа-яА-Я]{2,}$")
+
+
+# Заявления о выполненном действии → инструмент, который должен был быть вызван в этом же ответе.
+CLAIMS = [
+    (re.compile(r"(оформил[аи]?|передал[аи]?|отправил[аи]?)\s+заявк|заявк[аи]\s+(оформлен|передан|отправлен)", re.I),
+     "request_refund"),
+    (re.compile(r"(запланирова|перенесл|перенёс|назначил[аи]?\s+повтор)", re.I), "schedule_retry"),
+    (re.compile(r"(заморозил[аи]?|заморожен)", re.I), "pause_subscription"),
+    (re.compile(r"автопродлени\w*\s+(отключен|выключен)|(отключил[аи]?|выключил[аи]?)\s+автопродлени", re.I),
+     "cancel_autorenew"),
+]
+
+
+def unbacked_claims(text: str, actions: List[Dict[str, Any]]) -> List[str]:
+    """Агент не должен сообщать о действии, которого не делал: ищем такие заявления."""
+    done = {a["tool"] for a in actions if a.get("ok")}
+    return [tool for rx, tool in CLAIMS if rx.search(text or "") and tool not in done]
 
 
 def resolve_plan(profile: Profile, value: str):
@@ -111,6 +131,9 @@ class Agent:
 - Перед оплатой нужна почта для чека: если её нет — спроси и сохрани через save_email.
 - Списывать без согласия клиента нельзя. Возвраты решает владелец — не обещай одобрение.
 - Если инструмент вернул ошибку, следуй подсказке в поле next или объясни клиенту по-человечески.
+- О выполненном действии (оплата, заявка на возврат, перенос списания, заморозка, отключение) сообщай
+  ТОЛЬКО после успешного вызова инструмента в этом же ответе. Ты — Рада, говори о себе в женском роде.
+- Если клиент уже назвал причину или подтвердил действие — не переспрашивай, а выполняй.
 - Отвечай по-русски, коротко, обычным текстом без Markdown (без звёздочек и решёток). Ссылки на оплату
   система добавит кнопкой — не вставляй URL в текст.
 Сегодня {self._today()} (МСК)."""
@@ -146,6 +169,19 @@ class Agent:
         history = self.store.recall(chat_id)
         system = self.customer_prompt(profile) + "\n" + self.customer_state(chat_id, profile)
         result = await self.llm.run(system, history, text, CUSTOMER_TOOLS, h, "customer")
+        missing = unbacked_claims(result["text"], result["actions"])
+        if missing:
+            # самопроверка: заявил о действии без вызова инструмента — второй проход с требованием сделать его
+            log.warning("агент заявил о действии без инструмента (%s) — перепроверяю", ", ".join(missing))
+            nudge = (system + f"\n\nПРОВЕРКА: в прошлом черновике ты сообщил о действии ({', '.join(missing)}), "
+                     "но не вызвал инструмент. Если действие нужно — вызови инструмент сейчас; если нет — "
+                     "не утверждай, что оно выполнено.")
+            retry = await self.llm.run(nudge, history, text, CUSTOMER_TOOLS, h, "customer_selfcheck")
+            retry["actions"] = result["actions"] + retry["actions"]
+            retry["buttons"] = result["buttons"] + retry["buttons"]
+            result = retry
+            self.store.event(profile.id, "self_check", chat_id, tools=missing,
+                             fixed=not unbacked_claims(result["text"], result["actions"]))
         result["text"] = plain(result["text"])
         self.store.remember(chat_id, "user", text)
         self.store.remember(chat_id, "assistant", result["text"])

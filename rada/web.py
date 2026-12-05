@@ -53,6 +53,9 @@ def describe(e: Dict[str, Any], profiles: ProfileRegistry) -> Optional[str]:
         return f"Подписка заморожена на {d.get('days')} дн. вместо возврата"
     if k == "autorenew_off":
         return "Клиент отключил автопродление"
+    if k == "self_check":
+        return ("Самопроверка: агент заявил о действии без вызова инструмента — ответ пересобран"
+                + (" и действие выполнено" if d.get("fixed") else ""))
     if k == "client_connected":
         return f"Подключён новый клиент по описанию владельца: {d.get('plans')} тариф(а), без изменения кода"
     if k == "demo_fast_forward":

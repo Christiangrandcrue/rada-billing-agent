@@ -51,3 +51,11 @@ def test_onboarding_clamps_and_generates_ids():
     assert d["id"].startswith("c-") and [p["code"] for p in d["plans"]] == ["p1"]
     assert d["retry"]["max_attempts"] == 4 and d["pause"]["max_days"] == 60
     assert d["owner_chat_ids"] == [7]
+
+
+def test_unbacked_claims_detected():
+    from rada.agent import unbacked_claims
+    assert unbacked_claims("Оформила заявку на возврат, владелец решит.", []) == ["request_refund"]
+    assert unbacked_claims("Оформила заявку на возврат.", [{"tool": "request_refund", "ok": True}]) == []
+    assert unbacked_claims("Могу оформить заявку, если хотите.", []) == []
+    assert unbacked_claims("Повторное списание запланировано на 8 декабря.", []) == ["schedule_retry"]
