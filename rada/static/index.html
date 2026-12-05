@@ -12,7 +12,7 @@
 :root[data-theme="dark"]{--bg:#121614;--card:#1a201d;--ink:#eef2ef;--soft:#9aa59f;--line:#2b332f;--accent:#4fd1a5;--accent-bg:#173a2e;--warn:#f0a070;--warn-bg:#3a2518;--chip:#232b27;color-scheme:dark}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif}
-.wrap{max-width:1080px;margin:0 auto;padding-inline:16px;padding-block:28px 60px}
+.wrap{max-width:1080px;margin:0 auto;padding-inline:16px;padding-block:28px 96px}  /* снизу место под кнопку чата */
 header{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:end;justify-content:space-between;margin-bottom:22px}
 h1{font-size:28px;line-height:1.15;margin:0;font-weight:800;text-wrap:balance}
 h1 small{display:block;font-size:15px;font-weight:600;color:var(--soft);margin-top:6px}
@@ -25,7 +25,12 @@ h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft
 .hero p{margin:6px 0 0;color:var(--ink)}
 .rate{font:500 15px "JetBrains Mono",monospace;color:var(--accent);text-align:right}
 .rate b{display:block;font:800 40px Manrope,sans-serif}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-top:12px}
+/* плитки и клиенты: скрипт делит их на ряды поровну (--row — сколько в ряду), каждый ряд заполнен — без «висящих» плиток */
+.grid,.clients{display:flex;flex-wrap:wrap;gap:12px}
+.grid{--row:4;margin-top:12px}
+.clients{--row:3}
+.grid>.tile,.clients>.client{flex:1 1 calc((100% - (var(--row) - 1) * 12px) / var(--row) - .5px);min-width:0}
+.grid:empty{display:none}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;min-width:0}
 .tile .v{font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}
 .tile .l{color:var(--soft);font-size:13px}
@@ -34,7 +39,6 @@ h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft
 .step b{display:block;margin-bottom:4px}
 .step.hum{border-color:var(--warn);background:var(--warn-bg)}
 .step ul{margin:6px 0 0;padding-left:18px;color:var(--soft);font-size:14px}
-.clients{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
 .client{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
 .client a{color:var(--accent);font-weight:700;text-decoration:none}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
@@ -46,6 +50,7 @@ h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft
 .row .who{color:var(--soft);font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .row.good .t{color:var(--accent);font-weight:600}
 .row.bad .t{color:var(--warn)}
+.more{display:block;width:100%;border:0;border-top:1px solid var(--line);background:transparent;color:var(--accent);padding:12px 16px;font:700 14px Manrope,sans-serif;cursor:pointer}
 .empty{padding:22px 16px;color:var(--soft)}
 footer{margin-top:30px;color:var(--soft);font-size:13px}
 @media (max-width:720px){.hero{grid-template-columns:1fr}.rate{text-align:left}.ladder{grid-template-columns:1fr}.row{grid-template-columns:1fr;gap:2px}.hero .big{font-size:34px}}
@@ -55,25 +60,46 @@ footer{margin-top:30px;color:var(--soft);font-size:13px}
 .risk .item{padding:9px 14px;border-top:1px solid var(--line);font-size:14px}
 .risk .item:first-child{border-top:0}
 .risk .item b{font-variant-numeric:tabular-nums}
-.audit{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;font-size:14px;color:var(--soft)}
+.risk .ok{color:var(--accent)}
+.audit,.panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;font-size:14px;color:var(--soft)}
 .audit b{color:var(--ink)}
 .fab{position:fixed;right:18px;bottom:calc(18px + env(safe-area-inset-bottom,0px));background:var(--accent);color:var(--bg);border:0;border-radius:999px;padding:13px 20px;font:800 15px Manrope,sans-serif;cursor:pointer;box-shadow:0 6px 24px rgba(0,0,0,.18);z-index:20}
 .chat[hidden]{display:none}
 .chat{position:fixed;right:18px;bottom:calc(78px + env(safe-area-inset-bottom,0px));width:min(390px,calc(100vw - 36px));height:min(560px,calc(100vh - 120px));background:var(--card);border:1px solid var(--line);border-radius:18px;display:flex;flex-direction:column;box-shadow:0 12px 40px rgba(0,0,0,.22);z-index:20;overflow:hidden}
-.chat header{margin:0;padding:12px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;justify-content:space-between}
-.chat header b{font-size:15px}
-.chat select{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:8px;padding:5px 8px;font:600 13px Manrope,sans-serif;max-width:190px}
-.msgs{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+.chat header{margin:0;padding:10px 8px 10px 14px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:nowrap}
+.chat header b{font-size:15px;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat select{border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:8px;padding:5px 8px;font:600 13px Manrope,sans-serif;max-width:190px;min-width:0}
+.chat .x{flex:none;width:34px;height:34px;border:0;border-radius:8px;background:transparent;color:var(--soft);font:400 24px/1 Manrope,sans-serif;cursor:pointer;display:grid;place-items:center}
+.chat .x:hover,.chat .x:focus-visible{background:var(--chip);color:var(--ink)}
+.msgs{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px;overscroll-behavior:contain}
 .m{max-width:85%;padding:8px 11px;border-radius:12px;font-size:14px;line-height:1.4;white-space:pre-wrap;word-wrap:break-word}
 .m.bot{background:var(--chip);align-self:flex-start}
 .m.me{background:var(--accent-bg);align-self:flex-end}
+.m.me.failed{opacity:.55}
+.m.sys{align-self:center;background:transparent;color:var(--warn);font-size:12.5px;text-align:center;max-width:95%;padding:2px 6px}
+.status{display:flex;flex-direction:column;gap:8px}
+.typing{color:var(--soft)}
+.dots i{display:inline-block;width:4px;height:4px;margin-left:3px;border-radius:50%;background:currentColor;vertical-align:middle;animation:blink 1.2s infinite both}
+.dots i:nth-child(2){animation-delay:.2s}.dots i:nth-child(3){animation-delay:.4s}
+@keyframes blink{0%,80%,100%{opacity:.2}40%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.dots i{animation:none;opacity:.6}}
 .btns{display:flex;flex-direction:column;gap:6px;align-self:flex-start;max-width:85%}
 .btns a,.btns button{display:block;text-align:center;border:1px solid var(--accent);color:var(--accent);background:transparent;border-radius:10px;padding:7px 10px;font:700 13px Manrope,sans-serif;text-decoration:none;cursor:pointer}
 .chat form{display:flex;gap:6px;padding:10px;border-top:1px solid var(--line)}
 .chat input{flex:1;min-width:0;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:10px;padding:9px 11px;font:15px Manrope,sans-serif}
 .chat form button{border:0;background:var(--accent);color:var(--bg);border-radius:10px;padding:0 14px;font:800 14px Manrope,sans-serif;cursor:pointer}
 .hint{font-size:12px;color:var(--soft);padding:0 12px 8px}
+.card-no{white-space:nowrap;font-variant-numeric:tabular-nums;color:var(--ink)}
 @media (max-width:720px){.risk{grid-template-columns:1fr}}
+/* телефон: открытый чат на весь экран, поле ввода над клавиатурой (высоту уточняет visualViewport) */
+@media (max-width:480px){
+  .chat{top:0;left:0;right:0;bottom:auto;width:100%;height:100vh;height:100dvh;border:0;border-radius:0;box-shadow:none;padding-bottom:env(safe-area-inset-bottom,0px)}
+  .chat header{padding-top:max(10px,env(safe-area-inset-top,0px))}
+  .chat select{max-width:150px}
+  .chat input{font-size:16px}
+  body.chat-open{overflow:hidden}
+  body.chat-open .fab{display:none}
+}
 
 .vs{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .vs .col{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
@@ -91,7 +117,7 @@ footer{margin-top:30px;color:var(--soft);font-size:13px}
   <header>
     <h1>Рада — агент, который не даёт подписке слететь
       <small>Автопродление, спасение сорвавшихся оплат, возвраты и чеки — через MCP ЮKassa</small></h1>
-    <div class="tabs" id="tabs"><button class="on" data-p="">Все клиенты</button></div>
+    <div class="tabs" id="tabs"><button class="on" type="button" data-p="">Все клиенты</button></div>
   </header>
 
   <section class="hero">
@@ -120,20 +146,17 @@ footer{margin-top:30px;color:var(--soft);font-size:13px}
       <div class="big" id="vs-agent">0 действий человека</div><div class="note" id="vs-note">замер на стенде: тестовый магазин хакатона, тестовые карты ЮKassa</div></div>
   </div>
 
-  <h2>Выручка под риском — ближайшие 7 дней</h2>
-  <div class="risk">
-    <div class="tile"><div class="v" id="risk-v">0 ₽</div><div class="l" id="risk-l">продлений под риском нет</div></div>
-    <div class="list" id="risk-list"><div class="item" style="color:var(--soft)">Агент предупреждает клиентов заранее: истекающая карта, прошлые отказы, неоплаченный счёт.</div></div>
-  </div>
+  <h2 id="risk-h">Выручка под риском — ближайшие 7 дней</h2>
+  <div class="panel" id="risk">Пока нечего показать: продлений под риском на ближайшие дни нет. Агент предупреждает клиентов заранее — истекающая карта, прошлые отказы, неоплаченный счёт.</div>
 
   <h2>Аудит потерь магазина</h2>
-  <div class="audit" id="audit">Владелец запускает командой /audit — агент через MCP проходит по истории платежей и считает, сколько оплат сорвалось и что из этого он отработал бы сам.</div>
+  <div class="audit" id="audit">Пока нечего показать: владелец ещё не запускал аудит. Команда /audit — агент через MCP пройдёт по истории платежей и посчитает, сколько оплат сорвалось и что из этого он отработал бы сам.</div>
 
   <h2>Кто что решает</h2>
   <div class="ladder">
     <div class="step"><b>Агент сам</b>Читает статусы и чеки, объясняет отказ, договаривается о дате, присылает ссылку — платит клиент сам.
       <ul><li>get_payment, get_payments, get_receipts</li><li>create_payment (ссылка с чеком)</li></ul></div>
-    <div class="step"><b>По согласию клиента</b>Автосписание только по карте, сохранённой с согласия при первой оплате, только на сумму тарифа, не больше N повторов.
+    <div class="step"><b>По согласию клиента</b>Автосписание только по карте, сохранённой с согласия при первой оплате, только на сумму тарифа, <span id="retries">с ограниченным числом повторов</span>.
       <ul><li>create_payment + payment_method_id</li><li>защита от двойного списания</li></ul></div>
     <div class="step hum"><b>Только после кнопки владельца</b>Возвраты и всё нестандартное. Сумму считает код по правилам сервиса, модель её не придумывает.
       <ul><li>create_refund с чеком возврата</li></ul></div>
@@ -148,96 +171,385 @@ footer{margin-top:30px;color:var(--soft);font-size:13px}
   <footer>Обновляется каждые 10 секунд. Данные тестового магазина хакатона ЮKassa.</footer>
 </div>
 
-<button class="fab" id="fab" type="button">💬 Поговорить с Радой</button>
-<div class="chat" id="chat" hidden>
-  <header><b>Рада — оплаты</b><select id="prof" aria-label="Сервис"></select></header>
-  <div class="msgs" id="msgs"></div>
-  <div class="hint">Тестовый магазин. Карта для оплаты: 5555 5555 5555 4642 (продление потом не пройдёт — это демо спасения), срок любой будущий, CVC любой. /demo — промотать месяц.</div>
-  <form id="f"><input id="inp" autocomplete="off" placeholder="Напишите Раде…" maxlength="1000"><button type="submit">→</button></form>
+<button class="fab" id="fab" type="button" aria-controls="chat" aria-expanded="false">💬 Поговорить с Радой</button>
+<div class="chat" id="chat" role="dialog" aria-label="Чат с Радой" hidden>
+  <header><b>Рада — оплаты</b><select id="prof" aria-label="Сервис"></select><button class="x" id="chat-x" type="button" aria-label="Свернуть чат" title="Свернуть чат">×</button></header>
+  <div class="msgs" id="msgs" aria-live="polite"></div>
+  <div class="hint">Тестовый магазин. Первая оплата — карта <span class="card-no">5555 5555 5555 4642</span>: продление потом не пройдёт, это демо спасения. Оплатить «другой картой» при спасении — успешная карта <span class="card-no">5555 5555 5555 4444</span>. Срок любой будущий, CVC любой. /demo — промотать месяц.</div>
+  <form id="f"><input id="inp" autocomplete="off" placeholder="Напишите Раде…" maxlength="1000" aria-label="Сообщение"><button type="submit" aria-label="Отправить">→</button></form>
 </div>
 <script>
-const rub = v => new Intl.NumberFormat('ru-RU',{maximumFractionDigits:0}).format(v||0)+' ₽';
-let profile = '';
-const GOOD = new Set(['rescued','renewed','subscribed','refunded','receipt_ok','card_warning','agreement']);
-const BAD = new Set(['failed','receipt_failed','refund_declined']);
-function tile(v,l){return `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div></div>`}
-function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-async function load(){
-  let d; try{ d = await (await fetch('api/metrics?days=30'+(profile?'&profile='+profile:''))).json(); }catch(e){ return; }
-  const m = d.metrics;
-  document.getElementById('rescued').textContent = rub(m.rescued_rub);
-  document.getElementById('rescued-sub').textContent = `спасено из ${rub(m.at_risk_rub)} сорвавшихся продлений · ${m.rescued} из ${m.failed_renewals} клиентов`;
-  document.getElementById('rate').textContent = m.rescue_rate==null ? '—' : m.rescue_rate+'%';
-  const calls = m.llm_calls || 0;
-  document.getElementById('tiles').innerHTML = [
-    tile(`${m.renewed} · ${rub(m.renewed_rub)}`,'автопродлений без участия человека'),
-    tile(m.avg_rescue_minutes==null?'—':m.avg_rescue_minutes+' мин','от отказа банка до оплаты'),
-    tile(m.card_warnings,'клиентов предупредили об истекающей карте до сбоя'),
-    tile(m.agreements,'договорённостей о дате повтора'),
-    tile(`${m.refunds} · ${rub(m.refunds_rub)}`,`возвратов, все с подтверждением владельца (заявок: ${m.refund_requests})`),
-    tile(`${m.receipts_ok}${m.receipts_failed?' / ⚠ '+m.receipts_failed:''}`,'чеков зарегистрировано в ФНС'),
-    tile(`${m.subscribed} · ${rub(m.subscribed_rub)}`,'новых подписок через чат'),
-    tile(`${m.retained||0} · ${rub(m.retained_rub||0)}/мес`,`клиентов удержано от отмены (предложений: ${m.retention_offered||0})`),
-    tile(m.invoices||0,'счетов юрлицам через MCP create_invoice'),
-    tile(calls?Math.round((m.llm_tokens_in+m.llm_tokens_out)/calls)+' ток.':'—',`на одно обращение к модели · ${calls} обращений, ${m.llm_avg_ms} мс`)
-  ].join('');
-  const tabs = document.getElementById('tabs');
-  if (tabs.children.length===1) {
-    d.clients.forEach(c=>{const b=document.createElement('button');b.dataset.p=c.id;b.textContent=c.name;tabs.appendChild(b)});
-    tabs.onclick = e=>{ if(e.target.dataset.p===undefined) return; profile=e.target.dataset.p; [...tabs.children].forEach(x=>x.classList.toggle('on',x===e.target)); load(); };
-  }
-  document.getElementById('clients').innerHTML = d.clients.map(c=>`<div class="client"><b>${esc(c.name)}</b><div class="l" style="color:var(--soft);font-size:13px">${esc(c.about)}</div>
-    <div class="chips"><span class="chip">тарифов: ${c.plans}</span><span class="chip">возврат: ${esc(c.refund)}</span><span class="chip">${c.pause?'заморозка вместо возврата':'без заморозки'}</span><span class="chip">profiles/${esc(c.id)}.yaml</span></div>
-    ${c.link?`<a href="${esc(c.link)}" target="_blank" rel="noopener">Открыть как клиент в Telegram →</a>`:''}</div>`).join('');
-  renderRisk(d.risk || {count:0,rub:0,items:[],handled:0}); renderAudit(d.audit);
-  if (m.avg_rescue_minutes!=null) document.getElementById('vs-note').textContent = `замер на стенде: от отказа банка до оплаты — ${m.avg_rescue_minutes} мин в среднем (${m.rescued} из ${m.failed_renewals}); тестовый магазин, тестовые карты ЮKassa`;
-  const sel = document.getElementById('prof');
-  if (!sel.options.length) d.clients.forEach(c=>{ const o=document.createElement('option'); o.value=c.id; o.textContent=c.name; sel.appendChild(o); });
-  document.getElementById('feed').innerHTML = d.feed.length ? d.feed.map(f=>`<div class="row ${GOOD.has(f.kind)?'good':BAD.has(f.kind)?'bad':''}"><time>${esc(f.time)}</time><span class="who">${esc(f.client)}</span><span class="t">${esc(f.text)}</span></div>`).join('') : '<div class="empty">Пока событий нет — начните диалог с ботом.</div>';
+// ---- форматирование: как в журнале (fmt_rub на сервере) — неразрывный пробел в тысячах, копейки только если есть
+const NB = ' ';
+const grp = n => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, NB);
+const z = v => Number(v) || 0;
+function num(v){ const n = Math.round(z(v)); return (n < 0 ? '−' : '') + grp(Math.abs(n)); }
+function rub(v){ const k = Math.round(z(v) * 100), a = Math.abs(k), kop = a % 100;
+  return (k < 0 ? '−' : '') + grp(Math.floor(a / 100)) + (kop ? ',' + String(kop).padStart(2, '0') : '') + NB + '₽'; }
+function plural(n, one, few, many){ n = Math.abs(Math.trunc(z(n))); const u = n % 10, t = n % 100;
+  if (u === 1 && t !== 11) return one; if (u >= 2 && u <= 4 && (t < 12 || t > 14)) return few; return many; }
+const cnt = (n, one, few, many) => `${num(n)} ${plural(n, one, few, many)}`;
+function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function safeUrl(u){ try { const x = new URL(String(u)); return x.protocol === 'https:' ? x.href : null; } catch(e){ return null; } }
+const minutesText = m => (m == null || z(m) < 1) ? 'меньше минуты' : `${num(m)} мин`;
+const clientLabel = s => /^c-[0-9a-f]{4,32}$/.test(String(s || '')) ? 'клиент из /connect' : String(s || '—');
+const $ = id => document.getElementById(id);
+
+// ---- страница цифр
+let dashProfile = '', clients = [], lastFeed = [], feedLimit = 12;
+const GOOD = new Set(['rescued','renewed','subscribed','refunded','receipt_ok','card_warning','agreement','renewal_reminder','autopay_reconciled']);
+const BAD = new Set(['failed','receipt_failed','refund_declined','autopay_error']);
+const mqNarrow = matchMedia('(max-width:720px)'), mqPhone = matchMedia('(max-width:480px)');
+const tile = (v, l) => `<div class="tile"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`;
+
+function renderTiles(m){
+  const t = [], add = (show, v, l) => { if (show) t.push(tile(v, l)); };
+  add(z(m.renewed) > 0, `${num(m.renewed)} · ${rub(m.renewed_rub)}`,
+      `${plural(m.renewed, 'автопродление', 'автопродления', 'автопродлений')} без участия человека`);
+  add(z(m.rescued) > 0, minutesText(m.avg_rescue_minutes), 'в среднем от отказа банка до оплаты');
+  add(z(m.card_warnings) > 0, num(m.card_warnings),
+      `${plural(m.card_warnings, 'клиента', 'клиентов', 'клиентов')} предупредили об истекающей карте до сбоя`);
+  add(z(m.agreements) > 0, num(m.agreements),
+      `${plural(m.agreements, 'договорённость', 'договорённости', 'договорённостей')} о дате повтора`);
+  if (z(m.refunds) > 0) {
+    const req = z(m.refund_requests) >= z(m.refunds) ? ` из ${cnt(m.refund_requests, 'заявки', 'заявок', 'заявок')}` : '';
+    add(true, `${num(m.refunds)} · ${rub(m.refunds_rub)}`,
+        `${plural(m.refunds, 'возврат', 'возврата', 'возвратов')}${req} — все с подтверждением владельца`);
+  } else add(z(m.refund_requests) > 0, num(m.refund_requests),
+      `${plural(m.refund_requests, 'заявка', 'заявки', 'заявок')} на возврат — решает владелец`);
+  const ok = z(m.receipts_ok), bad = z(m.receipts_failed);
+  add(ok > 0 || bad > 0, num(ok), `${plural(ok, 'чек зарегистрирован', 'чека зарегистрированы', 'чеков зарегистрировано')} в ФНС`
+      + (bad ? ` · ⚠ ${cnt(bad, 'не прошёл', 'не прошли', 'не прошли')}` : ''));
+  add(z(m.subscribed) > 0, `${num(m.subscribed)} · ${rub(m.subscribed_rub)}`,
+      `${plural(m.subscribed, 'новая подписка', 'новые подписки', 'новых подписок')} через чат`);
+  if (z(m.retained) > 0) add(true, `${num(m.retained)} · ${rub(m.retained_rub)}/мес`,
+      `${plural(m.retained, 'клиент удержан', 'клиента удержаны', 'клиентов удержано')} от отмены`
+      + (z(m.retention_offered) ? ` · ${cnt(m.retention_offered, 'предложение', 'предложения', 'предложений')} остаться` : ''));
+  else add(z(m.retention_offered) > 0, num(m.retention_offered),
+      `${plural(m.retention_offered, 'раз', 'раза', 'раз')} агент предложил остаться вместо отмены`);
+  add(z(m.invoices) > 0, num(m.invoices), `${plural(m.invoices, 'счёт', 'счёта', 'счетов')} юрлицам через MCP create_invoice`);
+  const calls = z(m.llm_calls);
+  add(calls > 0, `${num((z(m.llm_tokens_in) + z(m.llm_tokens_out)) / (calls || 1))} ток.`,
+      `на одно обращение к модели · ${cnt(calls, 'обращение', 'обращения', 'обращений')}, в среднем ${num(m.llm_avg_ms)} мс`);
+  $('tiles').innerHTML = t.join('');
 }
 
-// ---- выручка под риском и аудит
+function renderHero(m){
+  $('rescued').textContent = rub(m.rescued_rub);
+  const f = z(m.failed_renewals);
+  $('rescued-sub').textContent = f
+    ? `спасено из ${rub(m.at_risk_rub)} сорвавшихся продлений · вернули ${num(m.rescued)} из ${cnt(f, 'клиента', 'клиентов', 'клиентов')}`
+    : `спасено из сорвавшихся продлений · за ${cnt(m.days || 30, 'день', 'дня', 'дней')} отказов банка не было`;
+  $('rate').textContent = m.rescue_rate == null ? '—' : num(m.rescue_rate) + '%';
+  $('vs-note').textContent = z(m.rescued) > 0
+    ? `замер на стенде: от отказа банка до оплаты — ${minutesText(m.avg_rescue_minutes)} в среднем (${num(m.rescued)} из ${num(f)}); тестовый магазин, тестовые карты ЮKassa`
+    : 'замер на стенде: тестовый магазин хакатона, тестовые карты ЮKassa';
+}
+
 function renderRisk(r){
-  document.getElementById('risk-v').textContent = rub(r.rub);
-  document.getElementById('risk-l').textContent = r.count ? `${r.count} продл. под риском · по ${r.handled} агент уже работает` : 'продлений под риском нет';
-  const list = document.getElementById('risk-list');
-  if (r.items && r.items.length) list.innerHTML = r.items.map(i=>`<div class="item"><b>${esc(i.renew)}</b> · ${esc(i.profile)} · ${esc(i.plan)} · ${rub(i.amount)} — ${esc(i.risks.join(', '))}${i.handled?' · <span style="color:var(--accent)">агент уже работает</span>':''}</div>`).join('');
+  r = r || {};
+  const box = $('risk'), days = z(r.days) || 7, items = Array.isArray(r.items) ? r.items : [];
+  $('risk-h').textContent = `Выручка под риском — ближайшие ${cnt(days, 'день', 'дня', 'дней')}`;
+  if (!z(r.count) || !items.length) {
+    box.className = 'panel';
+    box.textContent = 'Пока нечего показать: продлений под риском на ближайшие дни нет. Агент предупреждает клиентов заранее — истекающая карта, прошлые отказы, неоплаченный счёт.';
+    return;
+  }
+  box.className = 'risk';
+  const handled = z(r.handled) ? ` · агент уже занялся ${num(r.handled)} из ${num(r.count)}` : '';
+  box.innerHTML = `<div class="tile"><div class="v">${esc(rub(r.rub))}</div><div class="l">${esc(cnt(r.count, 'продление', 'продления', 'продлений') + ' под риском' + handled)}</div></div>`
+    + `<div class="list">${items.map(i => `<div class="item"><b>${esc(i.renew)}</b> · ${esc(i.profile)} · ${esc(i.plan)} · ${esc(rub(i.amount))} — ${esc((Array.isArray(i.risks) ? i.risks : []).join(', '))}${i.handled ? ' · <span class="ok">агент уже работает</span>' : ''}</div>`).join('')}</div>`;
 }
+
 function renderAudit(a){
-  if(!a) return;
-  document.getElementById('audit').innerHTML = `Последний аудит: не прошло <b>${esc(a.canceled)}</b> оплат на <b>${rub(a.canceled_rub)}</b>; из них агент отработал бы сам <b>${esc(a.agent_n)}</b> на <b>${rub(a.agent_rub)}</b>. Успешных оплат: ${esc(a.succeeded)}.`;
+  const el = $('audit');
+  if (!a) {
+    el.textContent = 'Пока нечего показать: владелец ещё не запускал аудит. Команда /audit — агент через MCP пройдёт по истории платежей и посчитает, сколько оплат сорвалось и что из этого он отработал бы сам.';
+    return;
+  }
+  const n = z(a.canceled), ok = z(a.succeeded);
+  const okText = ` ${cnt(ok, 'успешная оплата', 'успешные оплаты', 'успешных оплат')} за тот же период.`;
+  if (!n) { el.textContent = 'Последний аудит: сорвавшихся оплат не найдено.' + okText; return; }
+  el.innerHTML = `Последний аудит: ${esc(plural(n, 'не прошла', 'не прошли', 'не прошло'))} <b>${esc(cnt(n, 'оплата', 'оплаты', 'оплат'))}</b> на <b>${esc(rub(a.canceled_rub))}</b>; `
+    + `из них агент отработал бы сам <b>${esc(num(a.agent_n))}</b> на <b>${esc(rub(a.agent_rub))}</b>.${esc(okText)}`;
 }
+
+function renderRetries(){
+  const list = dashProfile ? clients.filter(c => c.id === dashProfile) : clients;
+  const vals = list.map(c => z(c.retries)).filter(n => n > 0);
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  $('retries').textContent = !vals.length ? 'с ограниченным числом повторов'
+    : lo === hi ? `не больше ${cnt(hi, 'повтора', 'повторов', 'повторов')}`
+    : `не больше ${num(lo)}–${num(hi)} ${plural(hi, 'повтора', 'повторов', 'повторов')} — по правилам сервиса`;
+}
+
+function renderClients(){
+  $('clients').innerHTML = clients.map(c => {
+    const link = safeUrl(c.link);
+    return `<div class="client"><b>${esc(c.name)}</b><div class="l" style="color:var(--soft);font-size:13px">${esc(c.about)}</div>
+    <div class="chips"><span class="chip">${esc(cnt(c.plans, 'тариф', 'тарифа', 'тарифов'))}</span><span class="chip">возврат: ${esc(c.refund)}</span><span class="chip">${c.pause ? 'заморозка вместо возврата' : 'без заморозки'}</span><span class="chip">profiles/${esc(c.id)}.yaml</span></div>
+    ${link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">Открыть как клиент в Telegram →</a>` : ''}</div>`;
+  }).join('');
+}
+
+function renderFeed(){
+  const el = $('feed');
+  if (!lastFeed.length) { el.innerHTML = '<div class="empty">Пока событий нет — начните диалог с ботом.</div>'; return; }
+  const lim = mqNarrow.matches ? Math.min(feedLimit, lastFeed.length) : lastFeed.length;
+  el.innerHTML = lastFeed.slice(0, lim).map(f => `<div class="row ${GOOD.has(f.kind) ? 'good' : BAD.has(f.kind) ? 'bad' : ''}"><time>${esc(f.time)}</time><span class="who">${esc(clientLabel(f.client))}</span><span class="t">${esc(f.text)}</span></div>`).join('');
+  if (lastFeed.length > lim) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'more'; b.textContent = 'Показать ещё';
+    b.onclick = () => { feedLimit += 12; renderFeed(); };
+    el.appendChild(b);
+  }
+}
+mqNarrow.addEventListener && mqNarrow.addEventListener('change', renderFeed);
+
+// число колонок: сколько влезает по минимальной ширине; плитки делятся на ряды поровну (10 → 4+3+3, 5 → 3+2),
+// каждый ряд заполнен целиком — без «висящих» плиток
+function balance(el, min){
+  const items = [...el.children], n = items.length; if (!n) return;
+  const w = el.clientWidth, cols = Math.max(1, Math.min(n, Math.floor((w + 12) / (min + 12))));
+  const rows = Math.ceil(n / cols), base = Math.floor(n / rows), extra = n % rows;
+  let i = 0;
+  for (let r = 0; r < rows; r++) {
+    const k = base + (r < extra ? 1 : 0);
+    for (let j = 0; j < k; j++) items[i++].style.setProperty('--row', k);
+  }
+}
+function relayout(){ balance($('tiles'), 220); balance($('clients'), 300); }
+if (window.ResizeObserver) new ResizeObserver(relayout).observe(document.querySelector('.wrap'));
+else addEventListener('resize', relayout);
+
+async function load(){
+  let d;
+  try {
+    const r = await fetch('api/metrics?days=30' + (dashProfile ? '&profile=' + encodeURIComponent(dashProfile) : ''), {cache: 'no-store'});
+    if (!r.ok) return;
+    d = await r.json();
+  } catch(e) { return; }
+  const m = d && d.metrics; if (!m) return;
+  clients = Array.isArray(d.clients) ? d.clients : [];
+  renderHero(m); renderTiles(m);
+  const tabs = $('tabs');
+  if (tabs.children.length === 1) {
+    clients.forEach(c => { const b = document.createElement('button'); b.type = 'button'; b.dataset.p = c.id; b.textContent = c.name; tabs.appendChild(b); });
+    tabs.onclick = e => { const b = e.target.closest('button'); if (!b || b.dataset.p === undefined) return;
+      dashProfile = b.dataset.p; [...tabs.children].forEach(x => x.classList.toggle('on', x === b)); feedLimit = 12; load(); };
+  }
+  renderClients(); renderRetries();
+  renderRisk(d.risk); renderAudit(d.audit);
+  lastFeed = Array.isArray(d.feed) ? d.feed : []; renderFeed();
+  const sel = $('prof');
+  if (!sel.options.length) {
+    clients.forEach(c => { const o = document.createElement('option'); o.value = c.id; o.textContent = c.name; sel.appendChild(o); });
+    syncSelect();
+  }
+  relayout();
+}
+
 // ---- чат на сайте: тот же агент, что в Telegram
-let session = '';
-try { session = localStorage.getItem('rada_session') || ''; } catch(e) {}
-if (!/^[a-f0-9]{32}$/.test(session)) {
-  session = Array.from(crypto.getRandomValues(new Uint8Array(16))).map(b=>b.toString(16).padStart(2,'0')).join('');
-  try { localStorage.setItem('rada_session', session); } catch(e) {}
-}
-let after = 0, started = false, polling = null;
-const msgs = document.getElementById('msgs');
-function bubble(text, who){ const d=document.createElement('div'); d.className='m '+who; d.textContent=text; msgs.appendChild(d); msgs.scrollTop=msgs.scrollHeight; }
-function buttons(list){
-  if(!list.length) return; const box=document.createElement('div'); box.className='btns';
-  list.forEach(b=>{ let el;
-    if(b.url){ el=document.createElement('a'); el.href=b.url; el.target='_blank'; el.rel='noopener'; }
-    else { el=document.createElement('button'); el.type='button'; el.onclick=()=>post('api/action',{session,data:b.data}); }
-    el.textContent=b.text; box.appendChild(el); });
-  msgs.appendChild(box); msgs.scrollTop=msgs.scrollHeight;
-}
-async function post(url, body){ try{ await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); }catch(e){ bubble('Нет связи — попробуйте ещё раз.','bot'); } }
-async function poll(){
-  try{ const r = await (await fetch('api/inbox?session='+session+'&after='+after)).json();
-    r.messages.forEach(m=>{ after=Math.max(after,m.id); bubble(m.text,'bot'); buttons(m.buttons||[]); }); }catch(e){}
-}
-document.getElementById('fab').onclick = ()=>{
-  const c=document.getElementById('chat'); c.hidden=!c.hidden;
-  if(!c.hidden && !started){ started=true; post('api/chat',{session,text:'/start',profile:document.getElementById('prof').value}); }
-  if(!c.hidden && !polling){ polling=setInterval(poll,1500); poll(); }
+const LS = {
+  get(k){ try { return localStorage.getItem(k); } catch(e) { return null; } },
+  set(k, v){ try { localStorage.setItem(k, v); } catch(e) {} },
 };
-document.getElementById('prof').onchange = e=>{ msgs.innerHTML=''; post('api/chat',{session,text:'/start',profile:e.target.value}); };
-document.getElementById('f').onsubmit = e=>{ e.preventDefault(); const i=document.getElementById('inp'); const t=i.value.trim(); if(!t) return; i.value=''; bubble(t,'me'); post('api/chat',{session,text:t,profile:document.getElementById('prof').value}); };
-load(); setInterval(load, 10000);
+const newSession = () => Array.from(crypto.getRandomValues(new Uint8Array(16))).map(b => b.toString(16).padStart(2, '0')).join('');
+// одна сессия = одна компания; свои реплики храним локально ({t: текст, a: id последнего ответа Рады на момент отправки})
+function loadChat(){
+  let s = LS.get('rada_session') || '', st = null;
+  try { st = JSON.parse(LS.get('rada_chat') || 'null'); } catch(e) {}
+  if (!/^[a-f0-9]{32}$/.test(s)) s = newSession();
+  if (!st || typeof st !== 'object' || st.session !== s || !Array.isArray(st.mine)) st = {session: s, profile: '', started: false, mine: []};
+  st.profile = typeof st.profile === 'string' ? st.profile : '';
+  st.started = st.started === true;
+  st.mine = st.mine.filter(x => x && typeof x.t === 'string').map(x => ({t: x.t.slice(0, 1000), a: z(x.a)})).slice(-60);
+  return st;
+}
+let chat = loadChat();
+function saveChat(){ LS.set('rada_session', chat.session); LS.set('rada_chat', JSON.stringify(chat)); }
+saveChat();
+
+const chatEl = $('chat'), msgs = $('msgs'), fab = $('fab'), inp = $('inp'), sel = $('prof');
+const statusBox = document.createElement('div'); statusBox.className = 'status';
+const typingEl = document.createElement('div'); typingEl.className = 'm bot typing'; typingEl.hidden = true;
+typingEl.innerHTML = 'Рада печатает<span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>';
+const offlineEl = document.createElement('div'); offlineEl.className = 'm sys'; offlineEl.hidden = true;
+offlineEl.textContent = 'Связь прервалась, переподключаюсь…';
+statusBox.append(typingEl, offlineEl);
+function clearMsgs(){ msgs.textContent = ''; msgs.appendChild(statusBox); }
+clearMsgs();
+
+let after = 0, restoring = true, myShown = 0, gen = 0, timer = null, inflight = false, fails = 0, waiting = 0, starting = null;
+const isOpen = () => !chatEl.hidden;
+const toBottom = () => { msgs.scrollTop = msgs.scrollHeight; };
+function addNode(node){ msgs.insertBefore(node, statusBox); toBottom(); return node; }
+function bubble(text, who){ const d = document.createElement('div'); d.className = 'm ' + who; d.textContent = text; return addNode(d); }
+function sysLine(text){ return bubble(text, 'sys'); }
+function setTyping(on){ typingEl.hidden = !on; if (on) toBottom(); }
+function setOffline(on){ offlineEl.hidden = !on; if (on) toBottom(); }
+function buttons(list){
+  const box = document.createElement('div'); box.className = 'btns';
+  list.forEach(b => {
+    if (!b || typeof b !== 'object') return;
+    let el;
+    if (b.url) { const u = safeUrl(b.url); if (!u) return; el = document.createElement('a'); el.href = u; el.target = '_blank'; el.rel = 'noopener noreferrer'; }
+    else if (b.data) { el = document.createElement('button'); el.type = 'button'; el.onclick = () => action(String(b.data)); }
+    else return;
+    el.textContent = String(b.text || ''); box.appendChild(el);
+  });
+  if (box.children.length) addNode(box);
+}
+
+// свои реплики встают между ответами Рады так же, как были до перезагрузки
+function flushMine(beforeId){
+  while (myShown < chat.mine.length && chat.mine[myShown].a < beforeId) bubble(chat.mine[myShown++].t, 'me');
+}
+function endRestore(){
+  if (!restoring) return;
+  restoring = false; flushMine(Infinity);
+  inp.disabled = false; inp.placeholder = 'Напишите Раде…';
+}
+
+function nextDelay(){ return fails ? Math.min(15000, 2000 * fails) : waiting ? 1500 : 5000; }
+function schedule(ms){
+  clearTimeout(timer); timer = null;
+  if (isOpen() || waiting) timer = setTimeout(poll, ms);  // закрытый чат без ожидания ответа — не опрашиваем
+}
+function expectReply(){ waiting = Date.now(); setTyping(true); if (!inflight) schedule(1500); }
+
+async function poll(){
+  timer = null;
+  if (!isOpen() && !waiting) return;
+  if (waiting && Date.now() - waiting > 90000) { waiting = 0; setTyping(false); }
+  if (inflight) return;
+  if (document.hidden && !waiting && !restoring) { schedule(nextDelay()); return; }
+  inflight = true;
+  const g = gen; let data = null;
+  try {
+    const r = await fetch(`api/inbox?session=${encodeURIComponent(chat.session)}&after=${after}`, {cache: 'no-store'});
+    if (r.ok) data = await r.json();
+  } catch(e) {}
+  inflight = false;
+  if (g !== gen) { schedule(0); return; }   // пока ждали, сменилась компания — ответ для старой сессии не показываем
+  if (!data || !Array.isArray(data.messages)) {
+    fails++;
+    if (fails >= 3) setOffline(true);
+    endRestore();
+    schedule(nextDelay());
+    return;
+  }
+  fails = 0; setOffline(false);
+  const fresh = data.messages.filter(m => m && z(m.id) > after).sort((a, b) => z(a.id) - z(b.id));
+  if (fresh.length) {
+    waiting = 0; setTyping(false);
+    if (!isOpen()) fab.textContent = '💬 Рада ответила';
+  }
+  for (const m of fresh) {
+    flushMine(z(m.id));
+    after = Math.max(after, z(m.id));
+    bubble(String(m.text ?? ''), 'bot');
+    buttons(Array.isArray(m.buttons) ? m.buttons : []);
+  }
+  endRestore();
+  schedule(nextDelay());
+}
+
+async function post(url, body){
+  let r;
+  try { r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}); }
+  catch(e) { sysLine('Не получилось отправить: нет связи. Попробуйте ещё раз'); return false; }
+  if (r.status === 429) { sysLine('Слишком много сообщений с вашей сети — подождите минуту'); return false; }
+  if (!r.ok) { sysLine('Не получилось отправить, попробуйте ещё раз'); return false; }
+  return true;
+}
+
+function startIfNeeded(){
+  if (chat.started) return Promise.resolve();
+  if (starting) return starting;
+  const g = gen;
+  chat.profile = chat.profile || sel.value || '';
+  starting = post('api/chat', {session: chat.session, text: '/start', profile: chat.profile}).then(ok => {
+    starting = null;
+    if (ok && g === gen) { chat.started = true; saveChat(); expectReply(); }
+  });
+  return starting;
+}
+
+// выбор компании: восстановить сохранённый; если компании больше нет — новая сессия
+function syncSelect(){
+  if (!sel.options.length) return;
+  const has = [...sel.options].some(o => o.value === chat.profile);
+  if (chat.profile && has) { sel.value = chat.profile; return; }
+  if (chat.profile && chat.started) { resetSession(sel.value); return; }
+  chat.profile = sel.value; saveChat();
+}
+function resetSession(profile){
+  gen++; clearTimeout(timer); timer = null; starting = null;
+  chat = {session: newSession(), profile, started: false, mine: []}; saveChat();
+  after = 0; myShown = 0; fails = 0; waiting = 0; restoring = false;
+  inp.disabled = false; inp.placeholder = 'Напишите Раде…';
+  clearMsgs(); setTyping(false); setOffline(false);
+}
+sel.onchange = async () => {
+  if (sel.value === chat.profile) return;
+  resetSession(sel.value);            // реплики разных компаний не смешиваются: новая сессия и чистая лента
+  await startIfNeeded();
+  if (!timer && !inflight) poll();
+};
+
+async function action(data){
+  const g = gen;
+  if (await post('api/action', {session: chat.session, data}) && g === gen) expectReply();
+}
+
+$('f').onsubmit = async e => {
+  e.preventDefault();
+  const t = inp.value.trim(); if (!t || restoring) return;
+  inp.value = '';
+  const g = gen, a = after, el = bubble(t, 'me');   // a — после какого ответа Рады стоит реплика
+  myShown = chat.mine.length;
+  const ok = await post('api/chat', {session: chat.session, text: t, profile: chat.profile || sel.value});
+  if (g !== gen) return;
+  if (ok) {
+    chat.mine.push({t, a}); chat.mine = chat.mine.slice(-60); myShown = chat.mine.length; saveChat();
+    expectReply();
+  } else {
+    el.classList.add('failed');
+    if (!inp.value) inp.value = t;
+  }
+};
+
+// открыть/свернуть
+function fitChat(){
+  const vv = window.visualViewport;
+  if (!vv || chatEl.hidden || !mqPhone.matches) { chatEl.style.top = ''; chatEl.style.height = ''; return; }
+  chatEl.style.top = vv.offsetTop + 'px';      // клавиатура уменьшает видимую область — поле ввода остаётся на виду
+  chatEl.style.height = vv.height + 'px';
+  toBottom();
+}
+if (window.visualViewport) { visualViewport.addEventListener('resize', fitChat); visualViewport.addEventListener('scroll', fitChat); }
+mqPhone.addEventListener && mqPhone.addEventListener('change', fitChat);
+
+const firstLoad = load();
+function setOpen(open){
+  chatEl.hidden = !open;
+  fab.textContent = open ? 'Свернуть чат' : '💬 Поговорить с Радой';
+  fab.setAttribute('aria-expanded', String(open));
+  document.body.classList.toggle('chat-open', open);
+  fitChat();
+  if (!open) { if (!waiting) { clearTimeout(timer); timer = null; } return; }
+  if (restoring) { inp.disabled = true; inp.placeholder = 'Загружаю переписку…'; }
+  if (!timer && !inflight) poll();
+  firstLoad.then(() => { syncSelect(); return startIfNeeded(); });
+  if (!mqPhone.matches) setTimeout(() => inp.focus(), 0);
+  toBottom();
+}
+fab.onclick = () => setOpen(chatEl.hidden);
+$('chat-x').onclick = () => { setOpen(false); fab.focus(); };
+chatEl.addEventListener('keydown', e => { if (e.key === 'Escape') { setOpen(false); fab.focus(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && (isOpen() || waiting) && !inflight) schedule(0); });
+setInterval(load, 10000);
 </script>
 </body>
 </html>

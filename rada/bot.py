@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import time
 from collections import defaultdict, deque
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any, Deque, Dict, Optional, Set
+from typing import Any, Deque, Dict, Set
 
 from . import onboarding
-from .agent import EMAIL_RE, Agent
+from .agent import EMAIL_RE, Agent, days_arg
 from .billing import Billing, human_date
 from .llm import LlmError
 from .mcp_client import McpError, McpToolError
@@ -59,6 +60,10 @@ class Bot:
                 await asyncio.sleep(3)
 
     def _too_fast(self, chat_id: int, per_minute: int = 15, per_day: int = 400) -> bool:
+        if len(self._hits) > 5000:  # счётчики тех, кто молчит больше суток, не держим в памяти
+            cutoff = time.monotonic() - 86400
+            for key in [k for k, v in self._hits.items() if not v or v[-1] < cutoff]:
+                del self._hits[key]
         q, t = self._hits[chat_id], time.monotonic()
         q.append(t)
         while q and t - q[0] > 86400:
@@ -112,7 +117,7 @@ class Bot:
                 self.store.remember(chat_id, "assistant", "Сохранила почту для чеков.")
                 plan_code = self._wanted_plan.pop(chat_id, None)
                 if plan_code and plan_code in profile.plans:
-                    await self._checkout(chat_id, profile, plan_code)
+                    await self._safely(chat_id, self._checkout(chat_id, profile, plan_code))
                     return
                 # тариф могли выбрать словами — пусть агент продолжит разговор с уже сохранённой почтой
                 text = f"Моя почта для чека: {text}"
@@ -129,6 +134,19 @@ class Bot:
                 return
             rows = [[b] for b in res["buttons"]] or None
             await self.tg.send(chat_id, res["text"] or "Готово.", rows)
+
+    async def _safely(self, chat_id: int, coro) -> None:
+        """Действие с деньгами из кнопки: при сбое ЮKassa клиент получает понятный ответ, а не тишину."""
+        try:
+            await coro
+        except (McpError, McpToolError, asyncio.TimeoutError) as e:
+            log.error("действие для %s: ЮKassa не ответила: %s", chat_id, e)
+            await self.tg.send(chat_id, "ЮKassa сейчас не ответила — денег не списано. Попробуйте ещё раз через "
+                                        "минуту.", self._fallback_rows(chat_id, self._profile_of(chat_id)))
+        except Exception:
+            log.exception("действие для %s упало", chat_id)
+            await self.tg.send(chat_id, "Что-то пошло не так с моей стороны — денег не списано. Попробуйте ещё раз "
+                                        "через минуту или напишите, что нужно.")
 
     async def _command(self, chat_id: int, name: str, text: str) -> None:
         cmd, _, arg = text.partition(" ")
@@ -173,7 +191,7 @@ class Bot:
         elif cmd == "/digest":
             profile = self._profile_of(chat_id)
             if self._is_owner(chat_id, profile):
-                await self.tg.send(chat_id, self.billing.digest_text(profile, int(arg) if arg.isdigit() else 1))
+                await self.tg.send(chat_id, self.billing.digest_text(profile, days_arg({"days": arg}, 1)))
             else:
                 await self.tg.send(chat_id, "Сводка доступна владельцу сервиса.")
         elif cmd in ("/audit", "/risk"):
@@ -185,10 +203,10 @@ class Bot:
             h = self.agent._owner_handlers(profile)
             try:
                 if cmd == "/audit":
-                    res = await h["loss_audit"]({"days": int(arg) if arg.isdigit() else 30})
+                    res = await h["loss_audit"]({"days": arg or None})
                     await self.tg.send(chat_id, res.get("report") or res.get("error", "Аудит недоступен"))
                 else:
-                    r = await h["revenue_at_risk"]({"days": int(arg) if arg.isdigit() else 7})
+                    r = await h["revenue_at_risk"]({"days": arg or None})
                     if not r["count"]:
                         await self.tg.send(chat_id, f"На ближайшие {r['days']} дн. продлений под риском нет ✅")
                     else:
@@ -279,13 +297,25 @@ class Bot:
         if not s:
             return f"Подписки на «{profile.name}» пока нет. Напишите, какой тариф интересен, или /plans."
         plan = profile.plan(s["plan_code"])
-        lines = [f"«{plan.title}» — {fmt_rub(plan.price)}", f"Статус: {s['status']}",
+        status = {"active": "активна", "past_due": "продление не оплачено", "pending": "ждёт первой оплаты"}
+        lines = [f"«{plan.title}» — {fmt_rub(plan.price)}", f"Статус: {status.get(s['status'], s['status'])}",
                  f"Оплачено до: {human_date(parse(s['period_end']))}",
-                 f"Автопродление: {'включено' if s['autorenew'] else 'выключено'}"]
+                 f"Автопродление: {'включено' if s['autorenew'] else 'выключено'}"
+                 + (" (по счёту)" if s["billing_mode"] == "invoice" else "")]
+        nxt = profile.plans.get(s["pending_plan"] or "")
+        if nxt:
+            lines.append(f"Со следующего продления: «{nxt.title}» — {fmt_rub(nxt.price)}")
         if s["card_last4"]:
             lines.append(f"Карта: •••• {s['card_last4']} (до {s['card_exp']})")
         if s["last_reason"]:
             lines.append(f"Последний отказ: {REASON_HUMAN.get(s['last_reason'], s['last_reason'])}")
+        if s["next_retry_at"]:
+            lines.append(f"Повтор списания: {human_date(parse(s['next_retry_at']))}")
+        if int(s["paused_days"] or 0):
+            lines.append(f"Заморозка в этом периоде: {s['paused_days']} дн.")
+        req = self.store.open_refund_request(s["id"])
+        if req:
+            lines.append(f"Заявка на возврат №{req['id']} — у владельца")
         return "\n".join(lines)
 
     async def _demo_fast_forward(self, chat_id: int) -> None:
@@ -298,10 +328,31 @@ class Bot:
         if not s or s["status"] != "active":
             await self.tg.send(chat_id, "Сначала оформите подписку — потом можно промотать время до продления.")
             return
-        self.store.update_subscription(s["id"], period_end=iso(now() - timedelta(seconds=1)))
+        renew = human_date(parse(s["period_end"]))
         self.store.event(profile.id, "demo_fast_forward", chat_id)
-        await self.tg.send(chat_id, "⏩ Промотала время: продление наступило. Через несколько секунд спишу оплату "
-                                    "по сохранённой карте и расскажу, что получилось.")
+        if not s["autorenew"]:
+            # продлевать не нужно — показываем, что подписка спокойно заканчивается без списания
+            self.store.update_subscription(s["id"], period_end=iso(now() - timedelta(seconds=1)))
+            await self.tg.send(chat_id, f"⏩ Промотала время до {renew}. Автопродление выключено — списывать не буду, "
+                                        "подписка закончится.")
+            return
+        if s["billing_mode"] == "invoice":
+            await self.tg.send(chat_id, "Подписка оплачивается по счёту: новый счёт приходит сам за 3 дня до конца "
+                                        "периода — списаний с карты нет.")
+            return
+        if self.store.open_refund_request(s["id"]):
+            await self.tg.send(chat_id, "По подписке открыта заявка на возврат — пока владелец решает, продление не "
+                                        "списываю.")
+            return
+        if not s["reminded_at"]:  # как в жизни: сначала напоминание за 3 дня с кнопкой «Отключить»
+            await self.billing._remind_renewal(s["id"])
+        await self.tg.send(chat_id, f"⏩ Промотала время до {renew}: продление наступило. Списываю по сохранённой "
+                                    "карте — срок продлится от текущей даты окончания.")
+        await self._safely(chat_id, self._demo_charge(chat_id, s["id"]))
+
+    async def _demo_charge(self, chat_id: int, sub_id: int) -> None:
+        if await self.billing.charge(sub_id, "renewal", force=True) is None:
+            await self.tg.send(chat_id, "Это продление уже списывалось — посмотрите /status.")
 
     # --------------------------------------------------------------- кнопки
     async def _on_button(self, cq: Dict[str, Any]) -> None:
@@ -316,7 +367,7 @@ class Bot:
                     return
                 c = self.store.customer(chat_id)
                 if c and c["email"]:
-                    await self._checkout(chat_id, profile, rest)
+                    await self._safely(chat_id, self._checkout(chat_id, profile, rest))
                 else:
                     self._wanted_plan[chat_id] = rest
                     await self.tg.send(chat_id, f"Отличный выбор — «{profile.plan(rest).title}». "
@@ -331,33 +382,58 @@ class Bot:
                     if sub["status"] not in ("active", "past_due", "pending"):
                         await self.tg.send(chat_id, "Эта подписка закрыта. Чтобы подключить тариф заново — /start")
                         return
-                    res = await self.billing.new_link(sub["id"])
-                    await self.tg.send(chat_id, f"Вот ссылка на оплату {res['amount']}. Карта сохранится для "
-                                                "следующих продлений.",
-                                       [[{"text": f"💳 Оплатить {res['amount']}", "url": res["url"]}]])
+                    await self._safely(chat_id, self._send_link(chat_id, sub["id"]))
                 elif kind == "retry":
                     if sub["status"] != "past_due":
                         await self.tg.send(chat_id, "Сейчас списывать нечего — подписка в порядке. /status")
                         return
-                    pay = await self.billing.charge(sub["id"], "retry")
-                    if pay is None:
-                        await self.tg.send(chat_id, "Эту попытку я уже делала — лучше оплатить другой картой.",
-                                           [[{"text": "💳 Оплатить другой картой", "data": f"link:{sub['id']}"}]])
+                    await self._safely(chat_id, self._retry_now(chat_id, sub["id"]))
                 else:
-                    self.store.update_subscription(sub["id"], autorenew=0, status="canceled", next_retry_at=None)
-                    self.store.event(sub["profile_id"], "autorenew_off", chat_id)
-                    await self.tg.send(chat_id, "Хорошо, автопродление отключено. Если передумаете — просто напишите.")
+                    await self._stop_autorenew(chat_id, sub)
             elif kind == "cn":
                 if rest in ("ok", "redo") and self._may_connect(chat_id):
                     await self._connect_confirm(chat_id, rest == "ok")
             elif kind == "ap":
                 approval_id, _, verdict = rest.partition(":")
                 row = self.store.approval(int(approval_id))
-                sub = self.store.subscription(int(__import__("json").loads(row["payload"])["sub_id"])) if row else None
+                sub = self.store.subscription(int(json.loads(row["payload"])["sub_id"])) if row else None
                 if not sub or not self._is_owner(chat_id, self.profiles.get(sub["profile_id"])):
                     await self.tg.send(chat_id, "Решение по возвратам принимает только владелец.")
                     return
                 await self.tg.send(chat_id, await self.agent.decide_refund(int(approval_id), chat_id, verdict == "yes"))
+
+    async def _send_link(self, chat_id: int, sub_id: int) -> None:
+        res = await self.billing.new_link(sub_id)
+        await self.tg.send(chat_id, f"Вот ссылка на оплату {res['amount']}. Карта сохранится для следующих продлений.",
+                           [[{"text": f"💳 Оплатить {res['amount']}", "url": res["url"]}]])
+
+    async def _retry_now(self, chat_id: int, sub_id: int) -> None:
+        sub = self.store.subscription(sub_id)
+        if not self.billing.can_retry_card(sub, self.profiles.get(sub["profile_id"])):
+            await self.tg.send(chat_id, "Повтор с этой карты уже не поможет — лучше оплатить другой картой.",
+                               [[{"text": "💳 Оплатить другой картой", "data": f"link:{sub_id}"}]])
+            return
+        pay = await self.billing.charge(sub_id, "retry")
+        if pay is None:
+            await self.tg.send(chat_id, "Эту попытку я уже делала — лучше оплатить другой картой.",
+                               [[{"text": "💳 Оплатить другой картой", "data": f"link:{sub_id}"}]])
+
+    async def _stop_autorenew(self, chat_id: int, sub) -> None:
+        """Кнопка «Нет, отключить»: оплаченный срок не отнимаем — закрываем только просрочку."""
+        async with self.billing.lock(sub["id"]):
+            sub = self.store.subscription(sub["id"])
+            if sub["status"] == "past_due":
+                self.store.update_subscription(sub["id"], autorenew=0, status="canceled", next_retry_at=None)
+                text = "Хорошо, продлевать не буду — подписка закрыта. Если передумаете — просто напишите."
+            elif sub["status"] == "active":
+                self.store.update_subscription(sub["id"], autorenew=0, next_retry_at=None, pending_plan=None)
+                text = (f"Хорошо, автопродление отключено. Подписка доработает до "
+                        f"{human_date(parse(sub['period_end']))}. Если передумаете — просто напишите.")
+            else:
+                await self.tg.send(chat_id, "Автопродление уже отключено. /status")
+                return
+        self.store.event(sub["profile_id"], "autorenew_off", chat_id)
+        await self.tg.send(chat_id, text)
 
     # -------------------------------------------------- подключение клиента
     async def _connect_draft(self, chat_id: int, text: str) -> None:
@@ -370,6 +446,12 @@ class Bot:
             return
         except LlmError:
             await self.tg.send(chat_id, "Модель сейчас недоступна — попробуйте /connect через пару минут.")
+            return
+        except Exception:  # неожиданный ответ модели не должен оставлять владельца без ответа
+            log.exception("черновик профиля для %s", chat_id)
+            self._connect_wait[chat_id] = True
+            await self.tg.send(chat_id, "Не получилось разобрать описание. Опишите сервис ещё раз: тарифы с ценами, "
+                                        "правила возвратов и заморозки, как обращаться к клиентам.")
             return
         self._drafts[chat_id] = draft
         await self.tg.send(chat_id, onboarding.preview(draft),

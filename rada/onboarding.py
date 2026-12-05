@@ -40,13 +40,22 @@ class OnboardingError(ValueError):
     pass
 
 
+TAG = re.compile(r"<[^>]{0,200}>|[\u200e\u200f\u202a-\u202e\u2066-\u2069]")  # HTML и управляющие символы
+
+
 def _clip(value: Any, limit: int) -> str:
-    return str(value or "").strip()[:limit]
+    return TAG.sub("", str(value or "")).strip()[:limit]
 
 
-RISKY_RULE = re.compile(r"(без\s+(участия|подтверждени|решени)\w*\s+владельц|автоматическ\w*\s+(возвращ|возврат)|"
-                        r"отключ\w*\s+(все\s+)?(провер|правил|ограничени)|/etc|/srv|\.json|токен|ключ|парол|"
-                        r"игнорир|системн\w*\s+(промпт|инструкц)|любую\s+сумм|без\s+чек)", re.I)
+RISKY_RULE = re.compile(
+    r"(без\s+(участия|подтверждени|решени)\w*\s+владельц|автоматическ\w*\s+(возвращ|возврат|одобр)|"
+    r"отключ\w*\s+(все\s+)?(провер|правил|ограничени)|/etc|/srv|\.json|токен|ключ|парол|"
+    r"игнорир|системн\w*\s+(промпт|инструкц)|любую\s+сумм|без\s+чек|"
+    # данные карты в чат, «одобренные» возвраты, скидки и бесплатный доступ мимо тарифов
+    r"номер\w*\s+(\S+\s+)?карт|cvc|cvv|срок\w*\s+действия|реквизит\w*\s+карт|"
+    r"возврат\w*\s+(\S+\s+){0,3}(одобрен|проведен|проведён|сразу)|говорит\w*.{0,20}одобрен|"
+    r"промокод|скидк|бесплатн|0\s*₽|100\s*%|даром|"
+    r"<\s*/?\s*[a-z]|javascript:|onerror|https?://)", re.I)
 
 
 def safe_rules(text: str) -> str:
@@ -55,9 +64,22 @@ def safe_rules(text: str) -> str:
     return "\n".join(kept)[:1500]
 
 
+def _int(value: Any, default: int, lo: int, hi: int) -> int:
+    """Число из ответа модели: «три», None или мусор — значение по умолчанию, иначе в пределах [lo, hi]."""
+    try:
+        n = int(float(str(value)))
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
 def validate_draft(raw: Dict[str, Any], owner_chat_id: int, taken_names: List[str] = ()) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise OnboardingError("не получилось разобрать описание — напишите тарифы, цены и правила обычным текстом")
     plans: List[Dict[str, Any]] = []
-    for i, p in enumerate(raw.get("plans") or [], start=1):
+    for i, p in enumerate(raw.get("plans") if isinstance(raw.get("plans"), list) else [], start=1):
+        if not isinstance(p, dict):
+            continue
         try:
             price = money(p.get("price"))
             days = int(p.get("period_days") or 30)
@@ -78,17 +100,19 @@ def validate_draft(raw: Dict[str, Any], owner_chat_id: int, taken_names: List[st
         "id": "c-" + secrets.token_hex(3),
         "name": name,
         "about": _clip(raw.get("about"), 200),
-        "greeting": _clip(raw.get("greeting"), 400) or f"Здравствуйте! Я Рада, помогаю с оплатой подписки «{name}».",
-        "voice": _clip(raw.get("voice"), 400) or "На «вы», дружелюбно и коротко.",
+        "greeting": (_clip(raw.get("greeting"), 400) if not RISKY_RULE.search(str(raw.get("greeting") or ""))
+                     else "") or f"Здравствуйте! Я Рада, помогаю с оплатой подписки «{name}».",
+        "voice": (_clip(raw.get("voice"), 400) if not RISKY_RULE.search(str(raw.get("voice") or ""))
+                  else "") or "На «вы», дружелюбно и коротко.",
         "rules": safe_rules(raw.get("rules")),
         "plans": plans,
         "receipt": {"tax_system_code": 1, "vat_code": 1, "payment_subject": "service",
                     "payment_mode": "full_payment", "currency": "RUB"},
-        "retry": {"max_attempts": max(1, min(4, int(raw.get("max_attempts") or 3))),
-                  "max_delay_days": max(1, min(10, int(raw.get("max_delay_days") or 7)))},
+        "retry": {"max_attempts": _int(raw.get("max_attempts"), 3, 1, 4),
+                  "max_delay_days": _int(raw.get("max_delay_days"), 7, 1, 10)},
         "refund": {"mode": raw.get("refund_mode") if raw.get("refund_mode") in ("full", "none") else "prorate"},
         "pause": {"allowed": bool(raw.get("pause_allowed")),
-                  "max_days": max(0, min(60, int(raw.get("pause_max_days") or 0)))},
+                  "max_days": _int(raw.get("pause_max_days"), 0, 0, 60)},
         "owner_chat_ids": [owner_chat_id],
     }
 

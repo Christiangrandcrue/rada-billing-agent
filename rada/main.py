@@ -70,7 +70,7 @@ async def main() -> None:
         outbox = WebOutbox()
         messenger = Messenger(tg, outbox)  # один интерфейс: Telegram и чат на сайте
         billing = Billing(store, gateways, profiles, llm, messenger.send, s.owner_chat_ids)
-        agent = Agent(store, billing, profiles, llm, s.demo_mode)
+        agent = Agent(store, billing, profiles, llm)
         owner_code = _secret("OWNER_CODE")
         if owner_code and len(owner_code) < 12:
             log.warning("OWNER_CODE короче 12 символов — задайте длинный код")

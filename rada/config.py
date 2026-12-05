@@ -39,11 +39,8 @@ class Settings:
     default_profile: str
     web_host: str
     web_port: int
-    public_url: str
     tick_seconds: int
     demo_mode: bool
-    llm_price_in_per_m: float = 0.0
-    llm_price_out_per_m: float = 0.0
     extra: dict = field(default_factory=dict)
 
     @staticmethod
@@ -64,12 +61,9 @@ class Settings:
             default_profile=os.environ.get("DEFAULT_PROFILE", "assorta"),
             web_host=os.environ.get("WEB_HOST", "127.0.0.1"),
             web_port=int(os.environ.get("WEB_PORT", "8796")),
-            public_url=os.environ.get("PUBLIC_URL", "").rstrip("/"),
             tick_seconds=int(os.environ.get("TICK_SECONDS", "15")),
             demo_mode=os.environ.get("DEMO_MODE", "1") == "1",
             # цена модели за 1 млн токенов, ₽ — для расчёта стоимости одной операции
-            llm_price_in_per_m=float(os.environ.get("LLM_PRICE_IN_PER_M", "26")),
-            llm_price_out_per_m=float(os.environ.get("LLM_PRICE_OUT_PER_M", "105")),
         )
 
     def missing(self) -> Optional[str]:

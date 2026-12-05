@@ -101,11 +101,12 @@ class Profile:
     plans: Dict[str, Plan]
     receipt: ReceiptConfig
     retry: RetryPolicy
-    refund_mode: str = "prorate"  # prorate | full
+    refund_mode: str = "prorate"  # prorate | full | none
     allow_pause: bool = False
     pause_max_days: int = 0
     owner_chat_ids: Tuple[int, ...] = ()
     greeting: str = ""
+    faq: str = ""  # дополнительные частые вопросы сервиса (что входит в тарифы, особые условия)
     shop: Optional[ShopConfig] = None
 
     def plan(self, code: str) -> Plan:
@@ -229,6 +230,7 @@ def profile_from_dict(raw: Dict[str, Any], source: str = "profile") -> Profile:
         pause_max_days=int(pause.get("max_days", 0)),
         owner_chat_ids=tuple(int(x) for x in raw.get("owner_chat_ids", []) or []),
         greeting=str(raw.get("greeting", "")),
+        faq=str(raw.get("faq", "") or "").strip(),
         shop=shop,
     )
 

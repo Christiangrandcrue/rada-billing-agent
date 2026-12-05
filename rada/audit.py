@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from .profiles import REASON_HUMAN, fmt_rub, plural
 from .store import iso, now

@@ -8,11 +8,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, List, Optional
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS customers (
@@ -28,7 +27,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     chat_id           INTEGER NOT NULL,
     profile_id        TEXT NOT NULL,
     plan_code         TEXT NOT NULL,
-    status            TEXT NOT NULL,          -- pending | active | past_due | paused | canceled
+    status            TEXT NOT NULL,          -- pending | active | past_due | canceled | expired
     period_end        TEXT,
     payment_method_id TEXT,
     autorenew         INTEGER NOT NULL DEFAULT 1,
@@ -43,6 +42,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     paused_days       INTEGER NOT NULL DEFAULT 0,  -- сколько дней заморозки уже использовано в периоде
     pending_plan      TEXT,                   -- тариф со следующего продления (удержание/смена тарифа)
     retention_offered_at TEXT,                -- когда предложили остаться (дешевле или заморозка)
+    reminded_at       TEXT,                   -- когда предупредили о ближайшем автосписании (за 3 дня)
     billing_mode      TEXT NOT NULL DEFAULT 'card',  -- card | invoice (юрлица платят по счёту)
     company           TEXT,
     inn               TEXT,
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 CREATE TABLE IF NOT EXISTS payments (
     id              TEXT PRIMARY KEY,
     subscription_id INTEGER NOT NULL,
-    kind            TEXT NOT NULL,            -- initial | renewal | retry | link
+    kind            TEXT NOT NULL,            -- initial | renewal | retry | link | invoice
     period_key      TEXT,
     plan_code       TEXT,
     url             TEXT,
@@ -150,23 +150,13 @@ class Store:
         want = {"subscriptions": [("paused_days", "INTEGER NOT NULL DEFAULT 0"), ("pending_plan", "TEXT"),
                                   ("retention_offered_at", "TEXT"),
                                   ("billing_mode", "TEXT NOT NULL DEFAULT 'card'"), ("company", "TEXT"),
-                                  ("inn", "TEXT")],
+                                  ("inn", "TEXT"), ("reminded_at", "TEXT")],
                 "payments": [("plan_code", "TEXT"), ("url", "TEXT")]}
         for table, cols in want.items():
             have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for name, decl in cols:
                 if name not in have:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-
-    @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            yield self.db
-            self.db.execute("COMMIT")
-        except Exception:
-            self.db.execute("ROLLBACK")
-            raise
 
     def one(self, sql: str, *args: Any) -> Optional[sqlite3.Row]:
         return self.db.execute(sql, args).fetchone()
@@ -224,18 +214,33 @@ class Store:
     def expiring_cards(self, horizon: datetime) -> List[sqlite3.Row]:
         return self.all(
             "SELECT * FROM subscriptions WHERE status='active' AND autorenew=1 AND warned_at IS NULL "
-            "AND card_exp IS NOT NULL AND period_end<=?", iso(horizon))
+            "AND billing_mode='card' AND card_exp IS NOT NULL AND period_end<=?", iso(horizon))
+
+    def renewal_reminders_due(self, horizon: datetime) -> List[sqlite3.Row]:
+        """Автосписание в ближайшие дни, а клиента ещё не предупредили (ст. 43 Единых правил, Декрет № 6 / 376-ФЗ)."""
+        return self.all(
+            "SELECT * FROM subscriptions WHERE status='active' AND autorenew=1 AND billing_mode='card' "
+            "AND payment_method_id IS NOT NULL AND reminded_at IS NULL AND period_end<=? AND period_end>?",
+            iso(horizon), iso(now()))
 
     def due_retries(self, at: datetime) -> List[sqlite3.Row]:
         return self.all(
             "SELECT * FROM subscriptions WHERE status='past_due' AND autorenew=1 AND next_retry_at IS NOT NULL "
             "AND next_retry_at<=? AND payment_method_id IS NOT NULL", iso(at))
 
-    def lapsed(self, at: datetime) -> List[sqlite3.Row]:
-        """Срок вышел, а продлевать не нужно (автопродление выключено)."""
-        return self.all("SELECT * FROM subscriptions WHERE status IN ('active','past_due') AND period_end IS NOT NULL "
-                        "AND ((autorenew=0 AND period_end<=?) OR (billing_mode='invoice' AND period_end<=?))",
-                        iso(at), iso(at - timedelta(days=3)))
+    def lapsed(self, at: datetime, grace_days: int = 3, past_due_days: int = 7) -> List[sqlite3.Row]:
+        """Подписки, которые пора закрыть:
+        - автопродление выключено и оплаченный срок вышел;
+        - активная (карта или счёт), но за grace_days после конца периода оплаты так и не было
+          (нет карты, счёт не оплачен, попытка списания потерялась);
+        - просрочка без запланированного повтора дольше past_due_days (повторы исчерпаны, ждали другую карту)."""
+        grace, closed = iso(at - timedelta(days=grace_days)), iso(at - timedelta(days=past_due_days))
+        return self.all(
+            "SELECT * FROM subscriptions WHERE status IN ('active','past_due') AND period_end IS NOT NULL AND ("
+            "(autorenew=0 AND period_end<=?) OR "
+            "(status='active' AND period_end<=?) OR "
+            "(status='past_due' AND next_retry_at IS NULL AND COALESCE(failed_at, period_end)<=?))",
+            iso(at), grace, closed)
 
     # --- платежи ---------------------------------------------------------
     def add_payment(self, payment_id: str, sub_id: int, kind: str, amount: Decimal, status: str,
@@ -267,10 +272,6 @@ class Store:
                         "AND status='pending' AND url IS NOT NULL AND created_at>=? ORDER BY created_at DESC LIMIT 1",
                         sub_id, plan_code, since)
 
-    def attempt_exists(self, sub_id: int, period_key: str, kind: str) -> bool:
-        return self.one("SELECT 1 FROM payments WHERE subscription_id=? AND period_key=? AND kind=?",
-                        sub_id, period_key, kind) is not None
-
     def update_payment(self, payment_id: str, **fields: Any) -> None:
         fields["updated_at"] = iso(now())
         cols = ", ".join(f"{k}=?" for k in fields)
@@ -290,9 +291,11 @@ class Store:
         return self.all("SELECT * FROM payments WHERE status='creating' AND created_at<?",
                         iso(now() - timedelta(minutes=older_than_minutes)))
 
-    def receipts_to_check(self) -> List[sqlite3.Row]:
+    def receipts_to_check(self, days: int = 3) -> List[sqlite3.Row]:
+        """Чеки свежих оплат: ОФД регистрирует чек за минуты, дольше трёх дней опрашивать бессмысленно."""
         return self.all("SELECT * FROM payments WHERE status='succeeded' AND "
-                        "(receipt_status IS NULL OR receipt_status='pending')")
+                        "(receipt_status IS NULL OR receipt_status='pending') AND created_at>=?",
+                        iso(now() - timedelta(days=days)))
 
     def last_paid(self, sub_id: int) -> Optional[sqlite3.Row]:
         return self.one("SELECT * FROM payments WHERE subscription_id=? AND status='succeeded' "
@@ -404,7 +407,3 @@ class Store:
     def usage(self, purpose: str, tokens_in: int, tokens_out: int, started: float) -> None:
         self.db.execute("INSERT INTO llm_usage(ts, purpose, tokens_in, tokens_out, ms) VALUES(?,?,?,?,?)",
                         (iso(now()), purpose, tokens_in, tokens_out, int((time.monotonic() - started) * 1000)))
-
-
-def add_days(dt: datetime, days: int) -> datetime:
-    return dt + timedelta(days=days)

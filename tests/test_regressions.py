@@ -1,6 +1,5 @@
 """Регрессии по находкам ревью: деньги и права."""
 from datetime import timedelta
-from decimal import Decimal
 
 import pytest
 
