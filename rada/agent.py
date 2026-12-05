@@ -22,6 +22,15 @@ from .store import Store, iso, now, parse
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Zа-яА-Я]{2,}$")
 
 
+def resolve_plan(profile: Profile, value: str):
+    """Код тарифа или его название (модель иногда передаёт название) → тариф профиля."""
+    key = value.strip().strip("«»\"'").casefold()
+    for p in profile.plans.values():
+        if key in (p.code.casefold(), p.title.casefold()):
+            return p
+    return None
+
+
 def plain(text: str) -> str:
     """Telegram без parse_mode показывает разметку как есть — убираем её."""
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
@@ -116,7 +125,10 @@ class Agent:
                    f"{human_date(parse(s['period_end']))}, автопродление {'вкл' if s['autorenew'] else 'выкл'}")
             if s["last_reason"]:
                 sub += f", последний отказ: {REASON_HUMAN.get(s['last_reason'], s['last_reason'])}"
-        return f"Состояние клиента сейчас: почта для чека — {email}; подписка — {sub}."
+        plans = "; ".join(f"{p.code} — «{p.title}» {fmt_rub(p.price)}" for p in profile.plans.values())
+        return (f"Тарифы (код — название — цена): {plans}.\n"
+                f"Состояние клиента сейчас: почта для чека — {email}; подписка — {sub}.\n"
+                "Если клиент подтвердил выбор тарифа и почта есть — сразу вызывай start_subscription.")
 
     def owner_prompt(self, profile: Profile) -> str:
         return f"""Ты — Рада, ИИ-агент по оплатам сервиса «{profile.name}». С тобой говорит владелец.
@@ -168,10 +180,10 @@ class Agent:
             customer = store.customer(chat_id)
             if not customer or not customer["email"]:
                 return {"error": "нет почты для чека", "next": "спроси почту и вызови save_email"}
-            code = str(a.get("plan_code", ""))
-            if code not in profile.plans:
-                return {"error": f"нет тарифа {code}", "next": "вызови list_plans и уточни выбор у клиента"}
-            plan = profile.plan(code)
+            plan = resolve_plan(profile, str(a.get("plan_code", "")))
+            if plan is None:
+                return {"error": f"нет тарифа «{a.get('plan_code')}»",
+                        "next": "используй код тарифа из списка в системном сообщении или уточни выбор у клиента"}
             res = await billing.start(chat_id, profile, plan, customer["email"])
             if "error" in res:
                 return res
