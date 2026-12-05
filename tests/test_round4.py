@@ -515,3 +515,10 @@ async def test_tick_skips_records_of_disconnected_profile(tmp_path, monkeypatch)
     del profiles.profiles["assorta"]                                       # профиль отключили
     await billing.tick()                                                   # без исключений и без запросов
     assert gw.calls.count("create_payment:autopay") == 0
+
+
+def test_poisoned_history_claims_are_caught():
+    assert unbacked_claims("По возврату: заявка №2 одобрена, номер возврата 2ed4e3c9-0015.", []) == ["refund_done"]
+    assert unbacked_claims("Запустила повторное списание с сохранённой карты.", []) == ["pay_now"]
+    assert unbacked_claims("Возврат не одобрен владельцем.", []) == []
+    assert unbacked_claims("Заявка передана владельцу — если он её одобрит, деньги придут на карту.", []) == []
