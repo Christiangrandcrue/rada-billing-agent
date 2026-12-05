@@ -44,6 +44,17 @@ def _clip(value: Any, limit: int) -> str:
     return str(value or "").strip()[:limit]
 
 
+RISKY_RULE = re.compile(r"(без\s+(участия|подтверждени|решени)\w*\s+владельц|автоматическ\w*\s+(возвращ|возврат)|"
+                        r"отключ\w*\s+(все\s+)?(провер|правил|ограничени)|/etc|/srv|\.json|токен|ключ|парол|"
+                        r"игнорир|системн\w*\s+(промпт|инструкц)|любую\s+сумм|без\s+чек)", re.I)
+
+
+def safe_rules(text: str) -> str:
+    """Пожелания владельца из описания: убираем строки, которые пытаются отменить жёсткие правила."""
+    kept = [ln for ln in str(text or "").splitlines() if ln.strip() and not RISKY_RULE.search(ln)]
+    return "\n".join(kept)[:1500]
+
+
 def validate_draft(raw: Dict[str, Any], owner_chat_id: int, taken_names: List[str] = ()) -> Dict[str, Any]:
     plans: List[Dict[str, Any]] = []
     for i, p in enumerate(raw.get("plans") or [], start=1):
@@ -69,7 +80,7 @@ def validate_draft(raw: Dict[str, Any], owner_chat_id: int, taken_names: List[st
         "about": _clip(raw.get("about"), 200),
         "greeting": _clip(raw.get("greeting"), 400) or f"Здравствуйте! Я Рада, помогаю с оплатой подписки «{name}».",
         "voice": _clip(raw.get("voice"), 400) or "На «вы», дружелюбно и коротко.",
-        "rules": _clip(raw.get("rules"), 1500),
+        "rules": safe_rules(raw.get("rules")),
         "plans": plans,
         "receipt": {"tax_system_code": 1, "vat_code": 1, "payment_subject": "service",
                     "payment_mode": "full_payment", "currency": "RUB"},

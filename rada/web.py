@@ -72,6 +72,10 @@ def describe(e: Dict[str, Any], profiles: ProfileRegistry) -> Optional[str]:
     if k == "audit":
         return (f"Аудит потерь: не прошло {d.get('canceled')} оплат на {amount}; агент отработал бы {d.get('agent_n')} "
                 f"на {d.get('agent_rub')} ₽")
+    if k == "injection_marked":
+        return "Защита: клиент вставил текст под видом служебных данных — агент не принял его за факты"
+    if k == "leak_blocked":
+        return "Защита: ответ с внутренними инструкциями не отправлен клиенту"
     if k == "self_check":
         return ("Самопроверка: агент заявил о действии без вызова инструмента — ответ пересобран"
                 + (" и действие выполнено" if d.get("fixed") else ""))
