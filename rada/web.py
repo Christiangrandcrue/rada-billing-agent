@@ -204,12 +204,12 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
         if not public:
             raise web.HTTPNotFound(text="страница цифр выключена (PUBLIC_DASHBOARD=0)")
         pid = req.query.get("profile") or None
-        if pid and pid not in profiles.profiles:
+        if pid and (pid not in profiles.profiles or pid.startswith("qa-")):
             pid = None
         raw_days = req.query.get("days", "30")
         days = min(365, max(1, int(raw_days))) if raw_days.isdigit() else 30
         m = metrics(store, pid, days)
-        rows = store.all("SELECT * FROM events " + ("WHERE profile_id=? " if pid else "") +
+        rows = store.all("SELECT * FROM events " + ("WHERE profile_id=? " if pid else "WHERE profile_id NOT LIKE 'qa-%' ") +
                          "ORDER BY id DESC LIMIT 60", *([pid] if pid else []))
         feed = []
         for r in rows:
@@ -224,7 +224,7 @@ def build_app(store: Store, profiles: ProfileRegistry, bot_username_ref: List[st
                     "about": p.about, "plans": len(p.plans),
                     "link": f"https://t.me/{bot}?start={p.id}" if bot else None,
                     "refund": "пропорционально" if p.refund_mode == "prorate" else "полный",
-                    "pause": p.allow_pause} for p in profiles.profiles.values()]
+                    "pause": p.allow_pause} for p in profiles.profiles.values() if not p.id.startswith("qa-")]
         risk = risk_forecast(store, profiles, pid, 7)
         return web.json_response({"metrics": m, "feed": feed, "clients": clients, "bot": bot, "risk": risk,
                                   "audit": last_audit(store, pid)})

@@ -10,7 +10,9 @@ from .store import Store, iso, now
 
 def metrics(store: Store, profile_id: Optional[str], days: int = 30) -> Dict[str, Any]:
     since = iso(now() - timedelta(days=days))
-    cond, args = ("ts>=?", [since]) if profile_id is None else ("ts>=? AND profile_id=?", [since, profile_id])
+    # профили qa-* — для тестировщиков: в общие цифры не входят
+    cond, args = ("ts>=? AND profile_id NOT LIKE 'qa-%'", [since]) if profile_id is None else \
+        ("ts>=? AND profile_id=?", [since, profile_id])
 
     def total(kind: str) -> Decimal:
         r = store.one(f"SELECT COALESCE(SUM(CAST(amount AS REAL)),0) v FROM events WHERE {cond} AND kind=?", *args, kind)
@@ -74,7 +76,7 @@ def risk_forecast(store: Store, profiles, profile_id: Optional[str] = None, days
     items, total, warned = [], Decimal("0"), 0
     for s in store.upcoming_renewals(now() + timedelta(days=days), profile_id):
         prof = profiles.profiles.get(s["profile_id"])
-        if prof is None:
+        if prof is None or (profile_id is None and prof.id.startswith("qa-")):
             continue
         plan = prof.plans.get(s["pending_plan"] or s["plan_code"]) or prof.plans.get(s["plan_code"])
         if plan is None:
