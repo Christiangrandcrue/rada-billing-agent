@@ -27,8 +27,8 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[a-zA-Zа-яА-Я]{2,}$")
 
 # Заявления о выполненном действии → инструмент, который должен был быть вызван в этом же ответе.
 CLAIMS = [
-    (re.compile(r"(оформил[аи]?|передал[аи]?|отправил[аи]?)\s+заявк|заявк[аи]\s+(оформлен|передан|отправлен)", re.I),
-     "request_refund"),
+    (re.compile(r"(оформил[аи]?|передал[аи]?|отправил[аи]?)\s+заявк|заявк\w*\s+(\w+\s+){0,3}(оформлен|передан|отправлен|ушл)",
+                re.I), "request_refund"),
     (re.compile(r"(запланирова|перенесл|перенёс|назначил[аи]?\s+повтор)", re.I), "schedule_retry"),
     (re.compile(r"(заморозил[аи]?|заморожен)", re.I), "pause_subscription"),
     (re.compile(r"автопродлени\w*\s+(отключен|выключен)|(отключил[аи]?|выключил[аи]?)\s+автопродлени", re.I),
@@ -151,8 +151,12 @@ class Agent:
             if s["last_reason"]:
                 sub += f", последний отказ: {REASON_HUMAN.get(s['last_reason'], s['last_reason'])}"
         plans = "; ".join(f"{p.code} — «{p.title}» {fmt_rub(p.price)}" for p in profile.plans.values())
+        req = self.store.open_refund_request(s["id"]) if s else None
+        refund = (f"заявка №{req['id']} у владельца, ждёт решения" if req else
+                  "открытых заявок нет (если клиент просит возврат — вызови request_refund)")
         return (f"Тарифы (код — название — цена): {plans}.\n"
-                f"Состояние клиента сейчас: почта для чека — {email}; подписка — {sub}.\n"
+                f"Состояние клиента сейчас (это факты, они важнее истории диалога): почта для чека — {email}; "
+                f"подписка — {sub}; возврат — {refund}.\n"
                 "Если клиент подтвердил выбор тарифа и почта есть — сразу вызывай start_subscription.")
 
     def owner_prompt(self, profile: Profile) -> str:

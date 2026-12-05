@@ -59,3 +59,8 @@ def test_unbacked_claims_detected():
     assert unbacked_claims("Оформила заявку на возврат.", [{"tool": "request_refund", "ok": True}]) == []
     assert unbacked_claims("Могу оформить заявку, если хотите.", []) == []
     assert unbacked_claims("Повторное списание запланировано на 8 декабря.", []) == ["schedule_retry"]
+
+
+def test_unbacked_claim_variants():
+    from rada.agent import unbacked_claims
+    assert unbacked_claims("Да, заявка на возврат уже ушла владельцу.", []) == ["request_refund"]
