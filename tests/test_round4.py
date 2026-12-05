@@ -364,7 +364,7 @@ def test_faq_comes_from_profile_rules(tmp_path, monkeypatch):
     assert "переслать тому, кто платит" in state and "PCI DSS" in state and "Акты и УПД агент не формирует" in state
 
 
-# --- напоминание о списании (ст. 43 Единых правил, Декрет № 6 / 376-ФЗ) ---------------------------
+# --- напоминание о списании за 3 дня и отказ одной кнопкой -------------------------------------------
 @pytest.mark.asyncio
 async def test_renewal_reminder_three_days_ahead_once(tmp_path, monkeypatch):
     store, profiles, gw, billing, out, agent = make(tmp_path, monkeypatch)

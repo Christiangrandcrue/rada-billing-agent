@@ -217,7 +217,7 @@ class Store:
             "AND billing_mode='card' AND card_exp IS NOT NULL AND period_end<=?", iso(horizon))
 
     def renewal_reminders_due(self, horizon: datetime) -> List[sqlite3.Row]:
-        """Автосписание в ближайшие дни, а клиента ещё не предупредили (ст. 43 Единых правил, Декрет № 6 / 376-ФЗ)."""
+        """Автосписание в ближайшие дни, а клиента ещё не предупредили (предупреждаем заранее; отказ по 376-ФЗ — сразу)."""
         return self.all(
             "SELECT * FROM subscriptions WHERE status='active' AND autorenew=1 AND billing_mode='card' "
             "AND payment_method_id IS NOT NULL AND reminded_at IS NULL AND period_end<=? AND period_end>?",
