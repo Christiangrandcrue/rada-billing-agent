@@ -20,7 +20,7 @@ log = logging.getLogger("rada.yookassa")
 
 
 class CancellationReader:
-    """Только чтение причины отказа через API ЮKassa (GET /v3/payments/{id})."""
+    """Только чтение через API ЮKassa (GET /v3/payments/{id}): причина отказа и срок карты."""
 
     API = "https://api.yookassa.ru/v3/payments/"
 
@@ -33,6 +33,22 @@ class CancellationReader:
         return self._auth is not None
 
     async def reason(self, payment_id: str) -> Optional[Dict[str, str]]:
+        data = await self._get(payment_id)
+        details = (data or {}).get("cancellation_details") or {}
+        if not details:
+            return None
+        return {"reason": str(details.get("reason", "")), "party": str(details.get("party", ""))}
+
+    async def card(self, payment_id: str) -> Optional[Dict[str, str]]:
+        """Последние цифры и срок карты — чтобы предупредить клиента ДО того, как продление сорвётся."""
+        data = await self._get(payment_id)
+        card = ((data or {}).get("payment_method") or {}).get("card") or {}
+        if not card.get("expiry_year"):
+            return None
+        return {"last4": str(card.get("last4", "")),
+                "exp": f"{int(card['expiry_year']):04d}-{int(card.get('expiry_month', 12)):02d}"}
+
+    async def _get(self, payment_id: str) -> Optional[Dict[str, Any]]:
         if not self._auth:
             return None
         try:
@@ -41,14 +57,10 @@ class CancellationReader:
                 if resp.status != 200:
                     log.warning("API ЮKassa %s для %s", resp.status, payment_id)
                     return None
-                data = await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as e:  # причина — бонус, без неё агент тоже работает
-            log.warning("не удалось прочитать причину отказа: %s", e)
+                return await resp.json()
+        except (aiohttp.ClientError, TimeoutError) as e:  # детали — бонус, без них агент тоже работает
+            log.warning("не удалось прочитать платёж из API: %s", e)
             return None
-        details = data.get("cancellation_details") or {}
-        if not details:
-            return None
-        return {"reason": str(details.get("reason", "")), "party": str(details.get("party", ""))}
 
 
 class Gateway:
@@ -119,3 +131,6 @@ class Gateway:
 
     async def cancellation(self, payment_id: str) -> Optional[Dict[str, str]]:
         return await self.reader.reason(payment_id)
+
+    async def card(self, payment_id: str) -> Optional[Dict[str, str]]:
+        return await self.reader.card(payment_id)

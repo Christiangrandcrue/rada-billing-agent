@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Рада — пульс подписок</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f6f5f1;--card:#fffefb;--ink:#1d2320;--soft:#5d6661;--line:#e3e1d8;--accent:#0f7b5f;--accent-bg:#e2f3ec;--warn:#b5521b;--warn-bg:#fbeadf;--chip:#efede6}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#121614;--card:#1a201d;--ink:#eef2ef;--soft:#9aa59f;--line:#2b332f;--accent:#4fd1a5;--accent-bg:#173a2e;--warn:#f0a070;--warn-bg:#3a2518;--chip:#232b27;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#121614;--card:#1a201d;--ink:#eef2ef;--soft:#9aa59f;--line:#2b332f;--accent:#4fd1a5;--accent-bg:#173a2e;--warn:#f0a070;--warn-bg:#3a2518;--chip:#232b27;color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Manrope,system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:1080px;margin:0 auto;padding-inline:16px;padding-block:28px 60px}
+header{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:end;justify-content:space-between;margin-bottom:22px}
+h1{font-size:28px;line-height:1.15;margin:0;font-weight:800;text-wrap:balance}
+h1 small{display:block;font-size:15px;font-weight:600;color:var(--soft);margin-top:6px}
+h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft);margin:34px 0 12px;font-weight:800}
+.tabs{display:flex;gap:6px;flex-wrap:wrap}
+.tabs button{border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:6px 14px;font:600 13px Manrope,sans-serif;cursor:pointer}
+.tabs button.on{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.hero{background:var(--accent-bg);border-radius:18px;padding:22px 24px;display:grid;grid-template-columns:1fr auto;gap:12px 24px;align-items:center}
+.hero .big{font-size:44px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums;color:var(--accent)}
+.hero p{margin:6px 0 0;color:var(--ink)}
+.rate{font:500 15px "JetBrains Mono",monospace;color:var(--accent);text-align:right}
+.rate b{display:block;font:800 40px Manrope,sans-serif}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px;margin-top:12px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;min-width:0}
+.tile .v{font-size:26px;font-weight:800;font-variant-numeric:tabular-nums}
+.tile .l{color:var(--soft);font-size:13px}
+.ladder{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.step{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.step b{display:block;margin-bottom:4px}
+.step.hum{border-color:var(--warn);background:var(--warn-bg)}
+.step ul{margin:6px 0 0;padding-left:18px;color:var(--soft);font-size:14px}
+.clients{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.client{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.client a{color:var(--accent);font-weight:700;text-decoration:none}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.chip{background:var(--chip);border-radius:6px;padding:2px 8px;font-size:12px;color:var(--soft)}
+.feed{background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+.row{display:grid;grid-template-columns:96px 150px 1fr;gap:12px;padding:10px 16px;border-top:1px solid var(--line);font-size:14px}
+.row:first-child{border-top:0}
+.row time{font:500 12px "JetBrains Mono",monospace;color:var(--soft);padding-top:2px}
+.row .who{color:var(--soft);font-size:13px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row.good .t{color:var(--accent);font-weight:600}
+.row.bad .t{color:var(--warn)}
+.empty{padding:22px 16px;color:var(--soft)}
+footer{margin-top:30px;color:var(--soft);font-size:13px}
+@media (max-width:720px){.hero{grid-template-columns:1fr}.rate{text-align:left}.ladder{grid-template-columns:1fr}.row{grid-template-columns:1fr;gap:2px}.hero .big{font-size:34px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Рада — агент, который не даёт подписке слететь
+      <small>Автопродление, спасение сорвавшихся оплат, возвраты и чеки — через MCP ЮKassa</small></h1>
+    <div class="tabs" id="tabs"><button class="on" data-p="">Все клиенты</button></div>
+  </header>
+
+  <section class="hero">
+    <div>
+      <div class="big" id="rescued">0 ₽</div>
+      <p id="rescued-sub">спасено из сорвавшихся продлений</p>
+    </div>
+    <div class="rate"><b id="rate">—</b>сорвавшихся оплат вернули</div>
+  </section>
+
+  <div class="grid" id="tiles"></div>
+
+  <h2>Кто что решает</h2>
+  <div class="ladder">
+    <div class="step"><b>Агент сам</b>Читает статусы и чеки, объясняет отказ, договаривается о дате, присылает ссылку — платит клиент сам.
+      <ul><li>get_payment, get_payments, get_receipts</li><li>create_payment (ссылка с чеком)</li></ul></div>
+    <div class="step"><b>По согласию клиента</b>Автосписание только по карте, сохранённой с согласия при первой оплате, только на сумму тарифа, не больше N повторов.
+      <ul><li>create_payment + payment_method_id</li><li>защита от двойного списания</li></ul></div>
+    <div class="step hum"><b>Только после кнопки владельца</b>Возвраты и всё нестандартное. Сумму считает код по правилам сервиса, модель её не придумывает.
+      <ul><li>create_refund с чеком возврата</li></ul></div>
+  </div>
+
+  <h2>Подключённые клиенты — без изменения кода</h2>
+  <div class="clients" id="clients"></div>
+
+  <h2>Журнал решений агента</h2>
+  <div class="feed" id="feed"><div class="empty">Пока событий нет — начните диалог с ботом.</div></div>
+
+  <footer>Обновляется каждые 10 секунд. Данные тестового магазина хакатона ЮKassa.</footer>
+</div>
+<script>
+const rub = v => new Intl.NumberFormat('ru-RU',{maximumFractionDigits:0}).format(v||0)+' ₽';
+let profile = '';
+const GOOD = new Set(['rescued','renewed','subscribed','refunded','receipt_ok','card_warning','agreement']);
+const BAD = new Set(['failed','receipt_failed','refund_declined']);
+function tile(v,l){return `<div class="tile"><div class="v">${v}</div><div class="l">${l}</div></div>`}
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+async function load(){
+  let d; try{ d = await (await fetch('api/metrics?days=30'+(profile?'&profile='+profile:''))).json(); }catch(e){ return; }
+  const m = d.metrics;
+  document.getElementById('rescued').textContent = rub(m.rescued_rub);
+  document.getElementById('rescued-sub').textContent = `спасено из ${rub(m.at_risk_rub)} сорвавшихся продлений · ${m.rescued} из ${m.failed_renewals} клиентов`;
+  document.getElementById('rate').textContent = m.rescue_rate==null ? '—' : m.rescue_rate+'%';
+  const calls = m.llm_calls || 0;
+  document.getElementById('tiles').innerHTML = [
+    tile(`${m.renewed} · ${rub(m.renewed_rub)}`,'автопродлений без участия человека'),
+    tile(m.avg_rescue_minutes==null?'—':m.avg_rescue_minutes+' мин','от отказа банка до оплаты'),
+    tile(m.card_warnings,'клиентов предупредили об истекающей карте до сбоя'),
+    tile(m.agreements,'договорённостей о дате повтора'),
+    tile(`${m.refunds} · ${rub(m.refunds_rub)}`,`возвратов, все с подтверждением владельца (заявок: ${m.refund_requests})`),
+    tile(`${m.receipts_ok}${m.receipts_failed?' / ⚠ '+m.receipts_failed:''}`,'чеков зарегистрировано в ФНС'),
+    tile(`${m.subscribed} · ${rub(m.subscribed_rub)}`,'новых подписок через чат'),
+    tile(calls?Math.round((m.llm_tokens_in+m.llm_tokens_out)/calls)+' ток.':'—',`на одно обращение к модели · ${calls} обращений, ${m.llm_avg_ms} мс`)
+  ].join('');
+  const tabs = document.getElementById('tabs');
+  if (tabs.children.length===1) {
+    d.clients.forEach(c=>{const b=document.createElement('button');b.dataset.p=c.id;b.textContent=c.name;tabs.appendChild(b)});
+    tabs.onclick = e=>{ if(e.target.dataset.p===undefined) return; profile=e.target.dataset.p; [...tabs.children].forEach(x=>x.classList.toggle('on',x===e.target)); load(); };
+  }
+  document.getElementById('clients').innerHTML = d.clients.map(c=>`<div class="client"><b>${esc(c.name)}</b><div class="l" style="color:var(--soft);font-size:13px">${esc(c.about)}</div>
+    <div class="chips"><span class="chip">тарифов: ${c.plans}</span><span class="chip">возврат: ${esc(c.refund)}</span><span class="chip">${c.pause?'заморозка вместо возврата':'без заморозки'}</span><span class="chip">profiles/${esc(c.id)}.yaml</span></div>
+    ${c.link?`<a href="${esc(c.link)}" target="_blank" rel="noopener">Открыть как клиент в Telegram →</a>`:''}</div>`).join('');
+  document.getElementById('feed').innerHTML = d.feed.length ? d.feed.map(f=>`<div class="row ${GOOD.has(f.kind)?'good':BAD.has(f.kind)?'bad':''}"><time>${esc(f.time)}</time><span class="who">${esc(f.client)}</span><span class="t">${esc(f.text)}</span></div>`).join('') : '<div class="empty">Пока событий нет — начните диалог с ботом.</div>';
+}
+load(); setInterval(load, 10000);
+</script>
+</body>
+</html>

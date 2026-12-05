@@ -1,0 +1,88 @@
+"""Точка входа: бот, двигатель подписок и страница с цифрами в одном процессе.
+
+    python -m rada.main
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+from typing import List
+
+import aiohttp
+from aiohttp import web
+
+from .agent import Agent
+from .billing import Billing
+from .bot import Bot
+from .config import Settings
+from .llm import Llm
+from .mcp_client import McpClient
+from .profiles import ProfileRegistry
+from .store import Store
+from .telegram import Telegram
+from .web import build_app
+from .yookassa import CancellationReader, Gateway
+
+log = logging.getLogger("rada")
+
+
+async def tick_loop(billing: Billing, seconds: int) -> None:
+    while True:
+        try:
+            await billing.tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("тик двигателя подписок упал — продолжаю")
+        await asyncio.sleep(seconds)
+
+
+async def main() -> None:
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    s = Settings.from_env()
+    missing = s.missing()
+    if missing:
+        raise SystemExit(f"Не задан {missing} (см. .env.example)")
+
+    store = Store(s.db_path)
+    profiles = ProfileRegistry(s.profiles_dir)
+    async with aiohttp.ClientSession() as http:
+        mcp = McpClient(s.mcp_url, s.mcp_token, http)
+        await mcp.connect()
+        gateway = Gateway(mcp, CancellationReader(s.shop_id, s.api_secret, http))
+        llm = Llm(s.llm_base_url, s.llm_api_key, s.llm_model, http, store)
+        tg = Telegram(s.telegram_token, http)
+        me = await tg.me()
+        await tg.set_commands()
+        billing = Billing(store, gateway, profiles, llm, tg.send, s.owner_chat_ids)
+        agent = Agent(store, gateway, billing, profiles, llm, s.demo_mode)
+        bot = Bot(tg, store, profiles, agent, billing, s.default_profile,
+                  os.environ.get("OWNER_CODE", ""), s.demo_mode)
+
+        username: List[str] = [me.get("username", "")]
+        runner = web.AppRunner(build_app(store, profiles, username))
+        await runner.setup()
+        await web.TCPSite(runner, s.web_host, s.web_port).start()
+        log.info("Рада запущена: бот @%s, профили %s, страница http://%s:%s/, причина отказа через API: %s",
+                 me.get("username"), ", ".join(profiles.profiles), s.web_host, s.web_port,
+                 "да" if gateway.reader.enabled else "нет")
+
+        tasks = [asyncio.create_task(bot.run()), asyncio.create_task(tick_loop(billing, s.tick_seconds))]
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:
+                pass
+        await stop.wait()
+        for t in tasks:
+            t.cancel()
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
